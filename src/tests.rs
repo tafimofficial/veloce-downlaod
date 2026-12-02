@@ -1,0 +1,314 @@
+use crate::engine::{compute_sha256, download_file_segmented, RateLimiter, TaskControl};
+use crate::extractors::{gdrive, github, youtube};
+use crate::models::{merge_ranges, missing_ranges, sanitize_filename, Category};
+use crate::muxer::find_ffmpeg;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::routing::get;
+use axum::Router;
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+
+#[test]
+fn test_range_math() {
+    let mut r = vec![(100, 200), (0, 50), (50, 100), (150, 250), (300, 300)];
+    merge_ranges(&mut r);
+    assert_eq!(r, vec![(0, 250)]);
+
+    let gaps = missing_ranges(500, &r);
+    assert_eq!(gaps, vec![(250, 500)]);
+
+    let gaps2 = missing_ranges(500, &[(100, 200), (300, 400)]);
+    assert_eq!(gaps2, vec![(0, 100), (200, 300), (400, 500)]);
+}
+
+#[test]
+fn test_filename_and_category() {
+    assert_eq!(sanitize_filename("a<b>c:d/e\\f|g?h*.mp4"), "a_b_c_d_e_f_g_h_.mp4");
+    assert_eq!(Category::from_filename("movie.mkv"), Category::Video);
+    assert_eq!(Category::from_filename("archive.7z"), Category::Compressed);
+    assert_eq!(Category::from_filename("setup.exe"), Category::Programs);
+    assert_eq!(Category::from_filename("song.mp3"), Category::Music);
+    assert_eq!(Category::from_filename("paper.pdf"), Category::Documents);
+}
+
+#[test]
+fn test_url_id_parsers() {
+    assert_eq!(
+        youtube::extract_video_id("https://www.youtube.com/watch?v=jNQXAC9IVRw&t=10s").as_deref(),
+        Some("jNQXAC9IVRw")
+    );
+    assert_eq!(
+        youtube::extract_video_id("https://youtu.be/aqz-KE-bpKQ").as_deref(),
+        Some("aqz-KE-bpKQ")
+    );
+    assert_eq!(
+        youtube::extract_video_id("https://www.youtube.com/shorts/abcdefghijk").as_deref(),
+        Some("abcdefghijk")
+    );
+    assert_eq!(
+        gdrive::extract_file_id("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view?usp=sharing").as_deref(),
+        Some("1AbCdEfGhIjKlMnOpQrStUvWxYz")
+    );
+}
+
+#[tokio::test]
+async fn test_github_blob_rewrite() {
+    let res = github::resolve_github(
+        "https://github.com/rust-lang/rust/blob/master/README.md",
+        &HashMap::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res.direct_url,
+        "https://raw.githubusercontent.com/rust-lang/rust/master/README.md"
+    );
+    assert_eq!(res.filename, "README.md");
+}
+
+#[tokio::test]
+async fn test_aggressive_segmented_download_pause_resume_integrity() {
+    // 5 MB deterministic payload
+    let total_len = 5 * 1024 * 1024;
+    let payload: Vec<u8> = (0..total_len)
+        .map(|i| ((i * 31 + (i >> 8)) & 0xff) as u8)
+        .collect();
+    let payload = Arc::new(payload);
+
+    let app = Router::new()
+        .route(
+            "/big.bin",
+            get(|State(data): State<Arc<Vec<u8>>>, headers: HeaderMap| async move {
+                let len = data.len();
+                if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                    if let Some(spec) = range_val.strip_prefix("bytes=") {
+                        let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", ""));
+                        let s: usize = s_str.parse().unwrap_or(0);
+                        let e: usize = if e_str.is_empty() {
+                            len - 1
+                        } else {
+                            e_str.parse::<usize>().unwrap_or(len - 1).min(len - 1)
+                        };
+                        let slice = data[s..=e].to_vec();
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(header::CONTENT_LENGTH, slice.len())
+                            .header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", s, e, len))
+                            .body(Body::from(slice))
+                            .unwrap();
+                    }
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_LENGTH, len)
+                    .body(Body::from((*data).clone()))
+                    .unwrap()
+            }),
+        )
+        .with_state(payload.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!("velocedm_test_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let part_file = tmp_dir.join("big.bin.velocepart");
+    let url = format!("http://127.0.0.1:{}/big.bin", port);
+
+    // Phase 1: Start with 16 aggressive connections, cancel after >= 1MB downloaded to simulate Pause!
+    let ctrl1 = Arc::new(TaskControl::new(None));
+    let ctrl1_clone = ctrl1.clone();
+    let global_lim = Arc::new(RateLimiter::new(None));
+
+    let (ranges_after_pause, tot1, res1) = download_file_segmented(
+        url.clone(),
+        &part_file,
+        HashMap::new(),
+        None,
+        true,
+        Vec::new(),
+        16,
+        true,
+        "main",
+        ctrl1.clone(),
+        global_lim.clone(),
+        move |snap| {
+            if snap.downloaded_bytes >= 1_000_000 {
+                ctrl1_clone.request_stop();
+            }
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(res1);
+    assert_eq!(tot1, Some(total_len as u64));
+
+    // Phase 2: Resume from saved ranges to completion!
+    let ctrl2 = Arc::new(TaskControl::new(None));
+    let (final_ranges, tot2, _) = download_file_segmented(
+        url,
+        &part_file,
+        HashMap::new(),
+        tot1,
+        true,
+        ranges_after_pause,
+        16,
+        true,
+        "main",
+        ctrl2,
+        global_lim,
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(tot2, Some(total_len as u64));
+    assert_eq!(final_ranges, vec![(0, total_len as u64)]);
+
+    // Verify exact byte-for-byte SHA-256 match!
+    use sha2::{Digest, Sha256};
+    let expected_sha = hex::encode(Sha256::digest(&*payload));
+    let actual_sha = compute_sha256(&part_file).unwrap();
+    assert_eq!(actual_sha, expected_sha);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    server.abort();
+}
+
+#[test]
+fn test_ffmpeg_detected_on_system() {
+    let ff = find_ffmpeg(None);
+    assert!(ff.is_some(), "FFmpeg should be detected on this system");
+}
+
+#[cfg(windows)]
+#[test]
+fn test_sparse_allocation_saves_disk_space() {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::FileExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCompressedFileSizeW(lp_file_name: *const u16, lp_file_size_high: *mut u32) -> u32;
+    }
+
+    let tmp = std::env::temp_dir().join(format!("velocedm_sparse_{}.bin", uuid::Uuid::new_v4()));
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&tmp)
+        .unwrap();
+    crate::engine::set_ntfs_sparse(&f, true);
+    f.set_len(20 * 1024 * 1024).unwrap(); // 20 MB logical size
+    let data: Vec<u8> = (0..65536).map(|i| ((i * 17) & 0xff) as u8).collect();
+    f.seek_write(&data, 10 * 1024 * 1024).unwrap(); // write 64 KB at 10 MB offset
+    f.sync_all().unwrap();
+    drop(f);
+
+    let wide: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut hi: u32 = 0;
+    let lo = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut hi) };
+    let actual_disk_bytes = ((hi as u64) << 32) | (lo as u64);
+    assert!(
+        actual_disk_bytes < 512 * 1024,
+        "Sparse 20MB file with 64KB written should use < 512KB on disk, used {}",
+        actual_disk_bytes
+    );
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn test_live_youtube_resolution() {
+    let yt = youtube::resolve_youtube("https://www.youtube.com/watch?v=aqz-KE-bpKQ", &HashMap::new())
+        .await
+        .expect("Live YouTube Innertube resolution should succeed");
+    assert!(!yt.options.is_empty());
+    let has_hd_merge = yt.options.iter().any(|o| o.needs_merge && o.audio_url.is_some());
+    assert!(has_hd_merge, "Expected adaptive HD video + audio merge options");
+
+    let yt2 = youtube::resolve_youtube("https://www.youtube.com/watch?v=Xi1An_lNw_M", &HashMap::new())
+        .await
+        .expect("Xi1An_lNw_M should resolve cleanly");
+    assert!(!yt2.options.is_empty());
+    assert!(!yt2.options[0].video_url.starts_with("resolve:"));
+}
+
+#[tokio::test]
+async fn test_live_youtube_video_audio_download_and_merge() {
+    let yt = youtube::resolve_youtube("https://www.youtube.com/watch?v=jNQXAC9IVRw", &HashMap::new())
+        .await
+        .expect("Resolve Me at the zoo");
+    let opt = yt
+        .options
+        .iter()
+        .find(|o| o.needs_merge && o.audio_url.is_some() && o.ext == "mp4")
+        .or_else(|| yt.options.iter().find(|o| o.needs_merge && o.audio_url.is_some()))
+        .expect("Should find separate video+audio merge option");
+
+    let tmp_dir = std::env::temp_dir().join(format!("velocedm_yt_test_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let v_part = tmp_dir.join("vid.mp4");
+    let a_part = tmp_dir.join("aud.m4a");
+    let merged_out = tmp_dir.join("final_merged.mp4");
+
+    let ctrl = Arc::new(TaskControl::new(None));
+    let lim = Arc::new(RateLimiter::new(None));
+
+    let (rv, tv, _) = download_file_segmented(
+        opt.video_url.clone(),
+        &v_part,
+        opt.headers.clone(),
+        opt.video_bytes,
+        true,
+        Vec::new(),
+        8,
+        true,
+        "video",
+        ctrl.clone(),
+        lim.clone(),
+        |_| {},
+    )
+    .await
+    .expect("Video stream download");
+
+    let (ra, ta, _) = download_file_segmented(
+        opt.audio_url.clone().unwrap(),
+        &a_part,
+        opt.headers.clone(),
+        opt.audio_bytes,
+        true,
+        Vec::new(),
+        4,
+        true,
+        "audio",
+        ctrl,
+        lim,
+        |_| {},
+    )
+    .await
+    .expect("Audio stream download");
+
+    assert!(!rv.is_empty() && tv.unwrap_or(0) > 0);
+    assert!(!ra.is_empty() && ta.unwrap_or(0) > 0);
+
+    let out_path = crate::muxer::merge_video_audio(None, &v_part, &a_part, &merged_out)
+        .await
+        .expect("FFmpeg video+audio merge should succeed");
+    assert!(out_path.exists());
+    let size = std::fs::metadata(&out_path).unwrap().len();
+    assert!(size > 50_000, "Merged output MP4 should be non-trivial ({} bytes)", size);
+    println!("Merged YouTube MP4 successfully: {} bytes at {:?}", size, out_path);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

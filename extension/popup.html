@@ -1,0 +1,57 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body {
+      margin: 0; width: 340px; font-family: 'Segoe UI', system-ui, sans-serif;
+      background: #0f172a; color: #e2e8f0;
+    }
+    .hdr {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 12px 14px; background: linear-gradient(135deg, #0f172a, #1e293b);
+      border-bottom: 1px solid #334155;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; color: #fff; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #ef4444; }
+    .dot.on { background: #10b981; box-shadow: 0 0 8px #10b981; }
+    .body { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+    .row { display: flex; align-items: center; justify-content: space-between; font-size: 12px; }
+    .btn {
+      border: 1px solid #334155; background: #1e293b; color: #f8fafc;
+      padding: 7px 11px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600;
+    }
+    .btn:hover { background: #334155; }
+    .btn.primary { background: linear-gradient(135deg, #0ea5e9, #2563eb); border-color: transparent; }
+    .btn.primary:hover { filter: brightness(1.1); }
+    .section-title { font-size: 11px; font-weight: 700; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.6px; margin-top: 4px; }
+    .list { max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+    .media-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 9px; border-radius: 6px; background: #1e293b; border: 1px solid #334155;
+      font-size: 12px; cursor: pointer;
+    }
+    .media-item:hover { border-color: #38bdf8; background: #0c4a6e; }
+    .tag { font-size: 10px; background: rgba(56,189,248,0.2); color: #38bdf8; padding: 2px 5px; border-radius: 4px; font-weight: 700; }
+    .empty { color: #64748b; font-size: 12px; text-align: center; padding: 14px 6px; }
+  </style>
+</head>
+<body>
+  <div class="hdr">
+    <div class="brand"><span class="dot" id="dot"></span> VeloceDM</div>
+    <button class="btn primary" id="open-app">Open App</button>
+  </div>
+  <div class="body">
+    <div class="row">
+      <span id="status-text">Checking desktop app...</span>
+      <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+        <input type="checkbox" id="intercept-toggle" checked /> Intercept
+      </label>
+    </div>
+    <button class="btn" id="dl-current-page">Download Current Page / URL with VeloceDM</button>
+    <div class="section-title">Detected Streams on This Tab</div>
+    <div class="list" id="media-list"><div class="empty">Play a video on YouTube, Facebook, or any site...</div></div>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

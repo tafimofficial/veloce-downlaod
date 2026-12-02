@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <title>Options & Settings - VeloceDM</title>
+  <link rel="stylesheet" href="styles/app.css" />
+</head>
+<body>
+<div class="dialog-wrap">
+  <div class="tabs">
+    <button class="tab-btn active" data-tab="general">General & Startup</button>
+    <button class="tab-btn" data-tab="engine">Aggressive Engine</button>
+    <button class="tab-btn" data-tab="folders">Save Folders</button>
+    <button class="tab-btn" data-tab="scheduler">Scheduler</button>
+    <button class="tab-btn" data-tab="extension">Browser Extension</button>
+  </div>
+
+  <!-- General -->
+  <div id="tab-general" class="card" style="display:flex;flex-direction:column;gap:10px;">
+    <label><input type="checkbox" id="s-autostart" /> Start VeloceDM automatically when Windows turns on (minimized to System Tray)</label>
+    <label><input type="checkbox" id="s-autostart-dl" /> Start downloads automatically without asking confirmation (single downloading popup)</label>
+    <label><input type="checkbox" id="s-intercept" /> Intercept downloads from Chrome / Edge Browser Extension</label>
+    <label><input type="checkbox" id="s-clipboard" /> Monitor Clipboard for downloadable URLs (YouTube, Drive, GitHub, ZIP, MP4...)</label>
+    <label><input type="checkbox" id="s-progwin" /> Open Download Progress Window automatically when download starts</label>
+    <label><input type="checkbox" id="s-popup" /> Show Download Complete Popup when finished</label>
+    <label><input type="checkbox" id="s-sound" /> Play sound notification when download completes</label>
+    <label><input type="checkbox" id="s-nosleep" /> Prevent PC from sleeping while downloads are active</label>
+    <div class="form-grid" style="margin-top:6px;">
+      <label>UI Theme</label>
+      <select id="s-theme" style="max-width:200px;">
+        <option value="dark">Dark Modern</option>
+        <option value="light">Light Clean</option>
+      </select>
+    </div>
+  </div>
+
+  <!-- Engine -->
+  <div id="tab-engine" class="card" style="display:none;flex-direction:column;gap:12px;">
+    <div class="form-grid">
+      <label>Default Connections</label>
+      <select id="s-conns" style="max-width:220px;">
+        <option value="4">4 connections</option>
+        <option value="8">8 connections</option>
+        <option value="16">16 connections (IDM Standard)</option>
+        <option value="24">24 connections (Turbo)</option>
+        <option value="32">32 connections (Aggressive)</option>
+        <option value="48">48 connections (Extreme)</option>
+      </select>
+
+      <label>Max Concurrent</label>
+      <input type="number" id="s-maxconc" min="1" max="16" style="max-width:120px;" />
+
+      <label>Global Speed Limit</label>
+      <div class="input-row" style="max-width:240px;">
+        <input type="number" id="s-glimit" min="0" placeholder="0 = Unlimited" />
+        <span>KB/s</span>
+      </div>
+
+      <label>FFmpeg Path</label>
+      <div class="input-row">
+        <input type="text" id="s-ffmpeg" placeholder="Auto-detected from PATH / WinGet / AppData" />
+      </div>
+    </div>
+    <label><input type="checkbox" id="s-http1" /> Aggressive Multi-TCP Socket Mode (opens independent TCP sockets per segment to bypass CDN per-connection throttling)</label>
+    <div id="ff-detect-info" style="font-size:12px;color:var(--text-muted);"></div>
+  </div>
+
+  <!-- Folders -->
+  <div id="tab-folders" class="card" style="display:none;flex-direction:column;gap:10px;">
+    <label style="margin-bottom:4px;"><input type="checkbox" id="s-autocat" /> Auto-categorize downloads into subfolders (Video, Music, Programs, Compressed, Documents)</label>
+    <div class="form-grid" id="folders-grid"></div>
+  </div>
+
+  <!-- Scheduler -->
+  <div id="tab-scheduler" class="card" style="display:none;flex-direction:column;gap:12px;">
+    <label><input type="checkbox" id="s-sched-on" /> Enable Automatic Queue Scheduler</label>
+    <div class="form-grid">
+      <label>Start Queue At</label>
+      <input type="time" id="s-sched-start" style="max-width:160px;" />
+      <label>Stop Queue At</label>
+      <input type="time" id="s-sched-stop" style="max-width:160px;" />
+    </div>
+  </div>
+
+  <!-- Browser Extension -->
+  <div id="tab-extension" class="card" style="display:none;flex-direction:column;gap:10px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <strong>VeloceDM Chrome / Edge / Brave Extension (Manifest V3)</strong>
+      <span id="ext-conn-badge" class="plat-badge">Checking...</span>
+    </div>
+    <p style="margin:0;font-size:12.5px;color:var(--text-muted);">
+      The extension intercepts browser downloads, sniffs YouTube &amp; Facebook DASH video/audio streams, and renders the floating "Download this video" panel over players.
+    </p>
+    <div style="font-size:12px;"><b>Extension Folder (Auto-Extracted):</b></div>
+    <div class="input-row">
+      <input type="text" id="ext-path-box" readonly />
+      <button class="btn primary" id="btn-open-ext">Open Extension Folder</button>
+    </div>
+    <ol style="margin:6px 0 0 18px;padding:0;font-size:12.5px;color:var(--text-muted);line-height:1.7;">
+      <li>Open <code>chrome://extensions</code> (or <code>edge://extensions</code>) in your browser.</li>
+      <li>Turn ON <b>Developer mode</b> (top-right toggle).</li>
+      <li>Click <b>Load unpacked</b> and select the extension folder above.</li>
+    </ol>
+    <div style="display:flex;gap:8px;margin-top:4px;">
+      <button class="btn" id="btn-copy-chrome">Copy chrome://extensions</button>
+      <button class="btn" id="btn-copy-edge">Copy edge://extensions</button>
+      <button class="btn" id="btn-export-custom">Export Extension to Custom Folder...</button>
+    </div>
+  </div>
+
+  <div class="dialog-footer">
+    <span id="save-msg" style="margin-right:auto;color:#34d399;font-size:12px;"></span>
+    <button class="btn" id="btn-close">Close</button>
+    <button class="btn primary" id="btn-save">Save Settings</button>
+  </div>
+</div>
+
+<script src="scripts/common.js"></script>
+<script src="scripts/settings.js"></script>
+</body>
+</html>

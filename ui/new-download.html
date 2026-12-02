@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <title>Download File Info - VeloceDM</title>
+  <link rel="stylesheet" href="styles/app.css" />
+</head>
+<body>
+<div class="dialog-wrap">
+  <div class="card">
+    <div style="font-weight:700;font-size:14px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;">
+      <span>Download File Info</span>
+      <span class="plat-badge" id="plat-badge">Direct</span>
+    </div>
+
+    <div class="form-grid">
+      <label>URL</label>
+      <div class="input-row">
+        <input type="text" id="url-input" placeholder="Paste YouTube, Facebook, Google Drive, GitHub, or any direct URL..." />
+        <button class="btn primary" id="btn-analyze">Analyze</button>
+      </div>
+
+      <label id="lbl-quality" style="display:none;">Quality / Format</label>
+      <div class="input-row" id="row-quality" style="display:none;">
+        <select id="quality-select"></select>
+      </div>
+
+      <label>Save As (Path)</label>
+      <div class="input-row">
+        <input type="text" id="dir-input" />
+        <button class="btn" id="btn-browse">Browse...</button>
+      </div>
+
+      <label>File Name</label>
+      <input type="text" id="filename-input" placeholder="file.ext" />
+
+      <label>Category</label>
+      <div class="input-row">
+        <select id="category-select">
+          <option value="General">General</option>
+          <option value="Video">Video</option>
+          <option value="Music">Music</option>
+          <option value="Programs">Programs</option>
+          <option value="Compressed">Compressed</option>
+          <option value="Documents">Documents</option>
+        </select>
+        <span style="font-size:12px;color:var(--text-muted);margin-left:8px;">Threads:</span>
+        <select id="conns-select" style="max-width:150px;">
+          <option value="4">4 (Gentle)</option>
+          <option value="8">8 (Fast)</option>
+          <option value="16" selected>16 (IDM Standard)</option>
+          <option value="24">24 (Turbo)</option>
+          <option value="32">32 (Ultra Aggressive)</option>
+          <option value="48">48 (Extreme)</option>
+        </select>
+      </div>
+    </div>
+  </div>
+
+  <!-- Info Summary Card -->
+  <div class="card" style="display:flex;gap:14px;align-items:center;">
+    <img id="thumb-img" style="width:128px;height:72px;object-fit:cover;border-radius:6px;display:none;border:1px solid var(--border);" />
+    <div style="flex:1;min-width:0;">
+      <div id="info-status" style="font-weight:600;">Ready. Enter or paste a URL and click Analyze, or click Start Download.</div>
+      <div style="display:flex;gap:18px;margin-top:6px;font-size:12px;color:var(--text-muted);" class="tabular">
+        <span>Size: <b id="info-size">Unknown</b></span>
+        <span>Resume: <b id="info-resume">Yes</b></span>
+        <span>Disk Free: <b id="info-free">—</b></span>
+      </div>
+    </div>
+  </div>
+
+  <div class="dialog-footer">
+    <button class="btn" id="btn-cancel">Cancel</button>
+    <button class="btn" id="btn-later">Download Later (Queue)</button>
+    <button class="btn primary" id="btn-start">Start Download</button>
+  </div>
+</div>
+
+<script src="scripts/common.js"></script>
+<script src="scripts/new-download.js"></script>
+</body>
+</html>

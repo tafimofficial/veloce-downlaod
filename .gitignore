@@ -1,0 +1,14 @@
+# Rust build outputs
+/target/
+
+# Release binaries & archives (published via GitHub Releases)
+/*.exe
+/*.zip
+*.velocepart
+*.velocevideo
+*.veloceaudio
+
+# OS artifacts
+Thumbs.db
+Desktop.ini
+.DS_Store

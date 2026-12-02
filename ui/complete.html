@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <title>Download Complete - VeloceDM</title>
+  <link rel="stylesheet" href="styles/app.css" />
+</head>
+<body>
+<div class="dialog-wrap" style="justify-content:space-between;">
+  <div style="display:flex;align-items:center;gap:12px;">
+    <div style="width:42px;height:42px;border-radius:10px;background:rgba(16,185,129,0.18);border:1px solid rgba(16,185,129,0.5);display:flex;align-items:center;justify-content:center;color:#34d399;font-size:22px;font-weight:800;">✓</div>
+    <div>
+      <div style="font-size:15px;font-weight:700;">Download Complete</div>
+      <div id="c-name" style="font-size:13px;color:#38bdf8;font-weight:600;word-break:break-all;">—</div>
+    </div>
+  </div>
+
+  <div class="card" style="font-size:12.5px;display:flex;flex-direction:column;gap:5px;">
+    <div><b>Saved to:</b> <span id="c-path" style="color:var(--text-muted);word-break:break-all;">—</span></div>
+    <div class="tabular"><b>File size:</b> <span id="c-size">—</span> &nbsp;•&nbsp; <b>Avg speed:</b> <span id="c-speed">—</span></div>
+    <div><b>Source:</b> <span id="c-plat" style="color:var(--text-muted);">—</span></div>
+  </div>
+
+  <div class="dialog-footer">
+    <button class="btn primary" id="btn-open">Open</button>
+    <button class="btn" id="btn-open-with">Open with...</button>
+    <button class="btn" id="btn-folder">Open Folder</button>
+    <button class="btn" id="btn-close">Close</button>
+  </div>
+</div>
+
+<script src="scripts/common.js"></script>
+<script src="scripts/complete.js"></script>
+</body>
+</html>

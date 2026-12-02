@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <title>VeloceDM - High-Speed Download Manager</title>
+  <link rel="stylesheet" href="styles/app.css" />
+</head>
+<body>
+<div class="app-shell">
+  <!-- Modern Top Header with Quick Auto-Start URL Bar -->
+  <div class="topbar">
+    <div class="brand">
+      <div class="brand-logo">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3v12m0 0l-5-5m5 5l5-5M4 20h16"/>
+        </svg>
+      </div>
+      <span>VeloceDM</span>
+    </div>
+
+    <div class="quick-url-wrap">
+      <input type="text" id="quick-url" placeholder="Paste YouTube, Facebook, Google Drive, GitHub, or any link & press Enter to download immediately..." />
+      <button class="btn sm subtle" id="btn-add-options" title="Choose quality & save folder before downloading">Options...</button>
+      <button class="btn sm primary" id="btn-quick-go">Download</button>
+    </div>
+
+    <button class="btn sm" id="btn-ext" title="Browser Extension Setup">Extension</button>
+    <button class="btn sm" id="btn-settings" title="Settings & Startup">Settings</button>
+  </div>
+
+  <!-- Compact Action Strip -->
+  <div class="action-strip">
+    <button class="btn sm" id="btn-resume" disabled>Resume</button>
+    <button class="btn sm" id="btn-pause" disabled>Pause</button>
+    <button class="btn sm danger" id="btn-cancel-sel" disabled title="Cancel and delete partial files">Cancel</button>
+    <button class="btn sm" id="btn-pause-all">Stop All</button>
+    <div class="strip-sep"></div>
+    <button class="btn sm" id="btn-select-all" title="Ctrl+A">Select All</button>
+    <button class="btn sm" id="btn-del-list" disabled title="Remove from list (keeps files on disk)">Remove List</button>
+    <button class="btn sm danger" id="btn-del-perm" disabled title="Permanently delete files + list (Shift+Del)">Perm Delete</button>
+    <button class="btn sm subtle" id="btn-del-done">Clear Completed</button>
+    <div class="strip-sep"></div>
+    <button class="btn sm" id="btn-batch">Batch / Playlist</button>
+
+    <input type="text" class="search-box" id="search-input" placeholder="Search downloads..." />
+  </div>
+
+  <div class="main-body">
+    <!-- Left Navigation Sidebar -->
+    <aside class="sidebar">
+      <div class="side-section">Library</div>
+      <div class="side-item active" data-filter="all"><span>All Downloads</span><span class="side-count" id="cnt-all">0</span></div>
+      <div class="side-item" data-filter="unfinished"><span>Active &amp; Paused</span><span class="side-count" id="cnt-unfinished">0</span></div>
+      <div class="side-item" data-filter="finished"><span>Completed</span><span class="side-count" id="cnt-finished">0</span></div>
+
+      <div class="side-section">Categories</div>
+      <div class="side-item" data-cat="Video"><span>Video</span><span class="side-count" id="cnt-Video">0</span></div>
+      <div class="side-item" data-cat="Music"><span>Music</span><span class="side-count" id="cnt-Music">0</span></div>
+      <div class="side-item" data-cat="Programs"><span>Programs</span><span class="side-count" id="cnt-Programs">0</span></div>
+      <div class="side-item" data-cat="Compressed"><span>Compressed</span><span class="side-count" id="cnt-Compressed">0</span></div>
+      <div class="side-item" data-cat="Documents"><span>Documents</span><span class="side-count" id="cnt-Documents">0</span></div>
+      <div class="side-item" data-cat="General"><span>General</span><span class="side-count" id="cnt-General">0</span></div>
+
+      <div class="spark-card">
+        <div class="spark-hdr"><span>Live Throughput</span><strong class="tabular" id="spark-speed" style="color:var(--accent);">0 KB/s</strong></div>
+        <canvas id="spark-canvas" width="175" height="44" style="width:100%;height:44px;"></canvas>
+      </div>
+    </aside>
+
+    <!-- Download Table -->
+    <div class="table-area" id="table-area">
+      <table class="dl-table" id="dl-table">
+        <thead>
+          <tr>
+            <th style="width:34px;"><input type="checkbox" id="chk-all" /></th>
+            <th style="width:310px;" data-sort="filename">File &amp; Source</th>
+            <th style="width:92px;" data-sort="size">Size</th>
+            <th style="width:230px;" data-sort="status">Progress</th>
+            <th style="width:105px;" data-sort="speed">Speed</th>
+            <th style="width:80px;">ETA</th>
+            <th style="width:132px;"></th>
+          </tr>
+        </thead>
+        <tbody id="dl-tbody"></tbody>
+      </table>
+
+      <div class="empty-state" id="empty-state">
+        <div style="font-size:15px;font-weight:700;color:var(--text-muted);">Ready for High-Speed Downloads</div>
+        <div style="font-size:12.5px;">Paste any URL above &amp; press Enter — or click any download in Chrome/Edge.<br/>Tip: Drag anywhere here to multi-select rows.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Status Bar -->
+  <div class="statusbar">
+    <span class="status-pill"><span class="dot" id="ext-dot"></span><span id="ext-status">Extension Bridge Ready</span></span>
+    <span class="status-pill"><span class="dot" id="ff-dot"></span><span id="ff-status">FFmpeg: Checking</span></span>
+    <span class="tabular" id="sel-summary">0 selected</span>
+    <span class="tabular" id="disk-free">Free: —</span>
+    <span style="margin-left:auto;display:flex;align-items:center;gap:8px;">
+      <span>Speed Limit:</span>
+      <select id="global-limit-sel" style="padding:3px 7px;font-size:11.5px;">
+        <option value="0">Unlimited</option>
+        <option value="512">512 KB/s</option>
+        <option value="1024">1 MB/s</option>
+        <option value="2048">2 MB/s</option>
+        <option value="5120">5 MB/s</option>
+        <option value="10240">10 MB/s</option>
+      </select>
+      <strong class="tabular" id="total-speed-bar" style="color:var(--accent);">0 KB/s</strong>
+    </span>
+  </div>
+</div>
+
+<div id="selection-box"></div>
+
+<!-- Context Menu -->
+<div class="ctx-menu" id="ctx-menu">
+  <div class="ctx-item" data-act="open"><span>Open File</span><span class="ctx-kbd">Enter</span></div>
+  <div class="ctx-item" data-act="open-folder"><span>Open Containing Folder</span></div>
+  <div class="ctx-item" data-act="show-progress"><span>Open Download Popup</span></div>
+  <div class="ctx-sep"></div>
+  <div class="ctx-item" data-act="resume"><span>Resume Download</span></div>
+  <div class="ctx-item" data-act="pause"><span>Pause Download</span></div>
+  <div class="ctx-item" data-act="change-path"><span>Change Save Folder...</span></div>
+  <div class="ctx-sep"></div>
+  <div class="ctx-item" data-act="copy-url"><span>Copy URL</span></div>
+  <div class="ctx-item" data-act="properties"><span>Properties &amp; SHA-256...</span></div>
+  <div class="ctx-item" data-act="select-all"><span>Select All</span><span class="ctx-kbd">Ctrl+A</span></div>
+  <div class="ctx-sep"></div>
+  <div class="ctx-item" data-act="del-list"><span>Remove from List (Keep File)</span><span class="ctx-kbd">Del</span></div>
+  <div class="ctx-item danger" data-act="del-perm"><span>Permanent Delete (File + List)</span><span class="ctx-kbd">Shift+Del</span></div>
+</div>
+
+<!-- Properties / Confirm Modal -->
+<div class="modal-backdrop" id="modal-backdrop">
+  <div class="modal-box">
+    <div class="modal-title" id="modal-title">Properties</div>
+    <div id="modal-body" style="font-size:12.5px;color:var(--text-muted);word-break:break-all;"></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;" id="modal-actions"></div>
+  </div>
+</div>
+
+<script src="scripts/common.js"></script>
+<script src="scripts/main.js"></script>
+</body>
+</html>
