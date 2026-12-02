@@ -15,7 +15,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 
 tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "stream", "gzip", "brotli", "deflate", "rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "stream", "gzip", "brotli", "deflate", "http2", "rustls-tls-webpki-roots"] }
 axum = { version = "0.8", features = ["ws"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

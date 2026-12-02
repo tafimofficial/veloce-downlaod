@@ -580,10 +580,15 @@ impl DownloadManager {
                         }
                     } else {
                         let elapsed = start_instant.elapsed().as_millis() as u64;
-                        let sha = compute_sha256(&final_saved_path).ok();
                         let actual_size = std::fs::metadata(&final_saved_path)
                             .map(|m| m.len())
                             .ok();
+                        // Never block completion on 100-200 GB files hashing synchronously; compute inline only if <= 4 GB!
+                        let sha = if actual_size.unwrap_or(0) <= 4u64 * 1024 * 1024 * 1024 {
+                            compute_sha256(&final_saved_path).ok()
+                        } else {
+                            None
+                        };
                         let completion_action;
                         {
                             let mut tasks = mgr.tasks.write();

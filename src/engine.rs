@@ -21,7 +21,12 @@ use std::os::windows::fs::FileExt;
 
 const MIN_SPLIT_BYTES: u64 = 512 * 1024;
 const MIN_CHUNK_BYTES: u64 = 256 * 1024;
-const MAX_RETRIES_PER_SEG: usize = 6;
+/// Buffer size per worker before flushing to disk (reduces syscalls & NTFS sparse fragmentation on 100-200GB files)
+const WRITE_BUFFER_BYTES: usize = 512 * 1024;
+/// Resilient retry budget per segment (resets whenever >= 64 KB healthy data arrives!)
+const MAX_RETRIES_PER_SEG: usize = 40;
+/// Seconds with zero bytes received on a segment before restarting the stalled socket
+const STALL_TIMEOUT_SECS: u64 = 12;
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 pub struct RateLimiter {
@@ -107,7 +112,7 @@ impl TaskControl {
         self.cancel.load(Ordering::SeqCst)
     }
 
-    /// Level-triggered async cancellation wait: returns immediately if stop was already requested!
+    /// Level-triggered async cancellation wait: returns immediately if stop was already requested.
     pub async fn wait_stop(&self) {
         let mut rx = self.stop_rx.clone();
         if *rx.borrow() {
@@ -178,10 +183,12 @@ pub fn build_client(headers_map: &HashMap<String, String>, force_http1: bool) ->
 
     let mut builder = Client::builder()
         .default_headers(headers)
-        .connect_timeout(Duration::from_secs(20))
-        .read_timeout(Duration::from_secs(30))
-        .pool_max_idle_per_host(32)
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(20))
+        .pool_max_idle_per_host(64)
         .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        .http2_adaptive_window(true)
         .redirect(reqwest::redirect::Policy::limited(12));
 
     if force_http1 {
@@ -402,8 +409,11 @@ where
         Ok(p) => p,
         Err(e) => {
             let err_s = e.to_string();
-            // Propagate 403/401/404/410 directly so caller can refresh expired URLs instead of blindly ignoring!
-            if err_s.contains("403") || err_s.contains("401") || err_s.contains("410") || err_s.contains("404") {
+            if err_s.contains("403")
+                || err_s.contains("401")
+                || err_s.contains("410")
+                || err_s.contains("404")
+            {
                 return Err(e);
             }
             if let Some(total) = known_total {
@@ -459,7 +469,6 @@ where
         .read(true)
         .write(true)
         .open(dest_part_path)?;
-    // Mark as NTFS sparse BEFORE setting length so disk storage is ONLY allocated for actually downloaded chunks!
     set_ntfs_sparse(&file, true);
     if file.metadata()?.len() != total_size {
         file.set_len(total_size)?;
@@ -494,23 +503,15 @@ where
     let worker_count = conns.min((total_size / MIN_CHUNK_BYTES).max(1) as usize);
     let active_workers = Arc::new(AtomicUsize::new(0));
     let total_downloaded_atomic = Arc::new(AtomicU64::new(initial_done_bytes));
+    let avg_worker_speed = Arc::new(AtomicU64::new(0));
     let on_progress = Arc::new(on_progress);
-
-    let clients: Vec<Client> = if force_http1 {
-        let mut v = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
-            v.push(build_client(&headers, true)?);
-        }
-        v
-    } else {
-        vec![build_client(&headers, false)?]
-    };
 
     let ticker_done = Arc::new(AtomicBool::new(false));
     let ticker_flag = ticker_done.clone();
     let coord_t = coord.clone();
     let total_dl_t = total_downloaded_atomic.clone();
     let active_w_t = active_workers.clone();
+    let avg_w_t = avg_worker_speed.clone();
     let cb_t = on_progress.clone();
     let ctrl_t = control.clone();
 
@@ -540,6 +541,9 @@ where
             } else {
                 smoothed_speed * 0.65 + inst_speed * 0.35
             };
+
+            let aw = active_w_t.load(Ordering::Relaxed).max(1) as u64;
+            avg_w_t.store((smoothed_speed as u64) / aw, Ordering::Relaxed);
 
             let (segments, ranges_snap) = {
                 let c = coord_t.lock();
@@ -575,18 +579,28 @@ where
     });
 
     let mut handles = Vec::with_capacity(worker_count);
-    for w_idx in 0..worker_count {
-        let client = clients[w_idx % clients.len()].clone();
+    for _w_idx in 0..worker_count {
         let target_url = target_url.clone();
+        let headers_clone = headers.clone();
         let file = file.clone();
         let coord = coord.clone();
         let control = control.clone();
         let global_limiter = global_limiter.clone();
         let total_dl = total_downloaded_atomic.clone();
         let active_w = active_workers.clone();
+        let avg_w_spd = avg_worker_speed.clone();
         let track_str = track_label.to_string();
 
         let h = tokio::spawn(async move {
+            let mut use_http1 = force_http1;
+            let mut client = match build_client(&headers_clone, use_http1) {
+                Ok(c) => c,
+                Err(e) => {
+                    coord.lock().fatal_error = Some(e.to_string());
+                    return;
+                }
+            };
+
             'outer: loop {
                 if control.is_stopped() {
                     break;
@@ -689,7 +703,15 @@ where
                         break;
                     }
 
-                    let (req_start, req_end) = *seg.bounds.lock();
+                    // Always start from written_cursor on each attempt so buffered unflushed data is never lost
+                    let req_start = {
+                        let written = seg.written_cursor.load(Ordering::Acquire);
+                        let mut b = seg.bounds.lock();
+                        b.0 = written;
+                        written
+                    };
+                    let req_end = seg.bounds.lock().1;
+
                     if req_start >= req_end {
                         *seg.state.lock() = "Finished".to_string();
                         break;
@@ -698,7 +720,7 @@ where
                     *seg.state.lock() = if retries == 0 {
                         "Sending GET...".to_string()
                     } else {
-                        format!("Retrying ({}/{})...", retries, MAX_RETRIES_PER_SEG)
+                        format!("Reconnecting ({}/{})...", retries, MAX_RETRIES_PER_SEG)
                     };
 
                     let range_hdr = format!("bytes={}-{}", req_start, req_end - 1);
@@ -716,37 +738,48 @@ where
                         Some(Ok(r)) if r.status().as_u16() == 200 && req_start == 0 => r,
                         Some(Ok(r)) if r.status().as_u16() == 200 && req_start > 0 => {
                             *seg.state.lock() = "Server ignored Range".to_string();
-                            let mut c = coord.lock();
-                            c.fatal_error = Some("Server returned 200 OK instead of 206 Partial Content".to_string());
+                            coord.lock().fatal_error = Some(
+                                "Server returned 200 OK instead of 206 Partial Content".to_string(),
+                            );
                             break;
                         }
                         Some(Ok(r)) => {
                             let code = r.status().as_u16();
                             retries += 1;
-                            if retries > MAX_RETRIES_PER_SEG || (code >= 400 && code < 500 && code != 429 && code != 408) {
+                            // Hard permanent client errors (401/403/404/410) fail fast; transient (408/429/5xx) retry resiliently
+                            let is_hard_client_err =
+                                (400..500).contains(&code) && code != 429 && code != 408;
+                            if is_hard_client_err || retries > MAX_RETRIES_PER_SEG {
                                 *seg.state.lock() = format!("HTTP {}", code);
-                                let mut c = coord.lock();
-                                c.fatal_error = Some(format!("HTTP {} from server", code));
+                                coord.lock().fatal_error =
+                                    Some(format!("HTTP {} from server", code));
                                 break;
                             }
-                            let backoff = Duration::from_millis(350 * retries as u64);
+                            let backoff_secs = (1u64 << (retries.min(4) - 1)).min(15);
                             tokio::select! {
-                                _ = tokio::time::sleep(backoff) => {},
+                                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {},
                                 _ = control.wait_stop() => break,
                             }
                             continue;
                         }
                         Some(Err(e)) => {
                             retries += 1;
+                            // If HTTP/1.1 forced mode failed on ALPN/connect, automatically fall back to HTTP/2 client
+                            if use_http1 && retries >= 2 {
+                                use_http1 = false;
+                            }
+                            if let Ok(fresh_client) = build_client(&headers_clone, use_http1) {
+                                client = fresh_client;
+                            }
                             if retries > MAX_RETRIES_PER_SEG {
                                 *seg.state.lock() = "Network Error".to_string();
-                                let mut c = coord.lock();
-                                c.fatal_error = Some(format!("Connection failed: {}", e));
+                                coord.lock().fatal_error =
+                                    Some(format!("Connection failed: {}", e));
                                 break;
                             }
-                            let backoff = Duration::from_millis(400 * retries as u64);
+                            let backoff_secs = (1u64 << (retries.min(4) - 1)).min(15);
                             tokio::select! {
-                                _ = tokio::time::sleep(backoff) => {},
+                                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {},
                                 _ = control.wait_stop() => break,
                             }
                             continue;
@@ -757,6 +790,13 @@ where
                     let mut stream = resp.bytes_stream();
                     let mut seg_completed_cleanly = false;
                     let mut stream_err: Option<String> = None;
+
+                    // 512 KB contiguous write buffer to eliminate NTFS sparse fragmentation & unlock SSD throughput on 100-200GB files
+                    let mut write_buf = Vec::with_capacity(WRITE_BUFFER_BYTES);
+                    let mut buf_start_offset = req_start;
+                    let mut bytes_since_connect = 0u64;
+                    let mut last_slow_check = Instant::now();
+                    let mut slow_checks = 0u8;
 
                     loop {
                         if control.is_stopped() {
@@ -772,18 +812,34 @@ where
                         }
 
                         let next_item = tokio::select! {
-                            item = stream.next() => item,
+                            item = stream.next() => Some(item),
+                            _ = tokio::time::sleep(Duration::from_secs(STALL_TIMEOUT_SECS)) => None,
                             _ = control.wait_stop() => {
                                 *seg.state.lock() = "Paused".to_string();
                                 break;
                             }
                         };
 
-                        match next_item {
+                        let chunk_opt = match next_item {
+                            None => {
+                                // Anti-stall watchdog triggered (no chunk for 12s) -> drop dead socket & reconnect immediately!
+                                stream_err = Some("Stalled socket watchdog reset".to_string());
+                                break;
+                            }
+                            Some(item) => item,
+                        };
+
+                        match chunk_opt {
                             Some(Ok(chunk)) => {
                                 if chunk.is_empty() {
                                     continue;
                                 }
+                                bytes_since_connect += chunk.len() as u64;
+                                if bytes_since_connect >= 64 * 1024 {
+                                    // Healthy data flowing -> reset transient retry counter for multi-hour 200GB resilience!
+                                    retries = 0;
+                                }
+
                                 let (write_offset, to_write, finished_now) = {
                                     let mut b = seg.bounds.lock();
                                     let (cur, end) = *b;
@@ -804,31 +860,59 @@ where
                                 control.task_limiter.acquire(to_write, &control).await;
                                 global_limiter.acquire(to_write, &control).await;
                                 if control.is_stopped() {
-                                    // Roll back reserved offset since we didn't write it
                                     let mut b = seg.bounds.lock();
                                     b.0 = write_offset;
                                     *seg.state.lock() = "Paused".to_string();
                                     break;
                                 }
 
-                                let f_clone = file.clone();
-                                let slice = chunk.slice(..to_write);
-                                let write_res = write_at_offset(&f_clone, &slice, write_offset);
-                                if let Err(e) = write_res {
-                                    let mut c = coord.lock();
-                                    c.fatal_error = Some(format!("Disk write error: {}", e));
-                                    break;
+                                if write_buf.is_empty() {
+                                    buf_start_offset = write_offset;
+                                }
+                                // Handle edge case if offset wasn't contiguous (e.g. shouldn't happen, but safe)
+                                if buf_start_offset + (write_buf.len() as u64) != write_offset {
+                                    if let Err(e) = flush_write_buf(&file, &mut write_buf, buf_start_offset, &seg) {
+                                        coord.lock().fatal_error = Some(format!("Disk write error: {}", e));
+                                        break;
+                                    }
+                                    buf_start_offset = write_offset;
                                 }
 
-                                seg.written_cursor
-                                    .store(write_offset + to_write as u64, Ordering::Release);
+                                write_buf.extend_from_slice(&chunk[..to_write]);
                                 seg.bytes_in_window
                                     .fetch_add(to_write as u64, Ordering::Relaxed);
                                 total_dl.fetch_add(to_write as u64, Ordering::Relaxed);
 
+                                if write_buf.len() >= WRITE_BUFFER_BYTES || finished_now {
+                                    if let Err(e) = flush_write_buf(&file, &mut write_buf, buf_start_offset, &seg) {
+                                        coord.lock().fatal_error = Some(format!("Disk write error: {}", e));
+                                        break;
+                                    }
+                                }
+
                                 if finished_now {
                                     seg_completed_cleanly = true;
                                     break;
+                                }
+
+                                // Slow-socket detector: if this worker is <10% of avg worker speed for 10+ secs on big remaining chunk, rotate socket!
+                                if last_slow_check.elapsed() >= Duration::from_secs(1) && bytes_since_connect > 512 * 1024 {
+                                    last_slow_check = Instant::now();
+                                    let my_spd = seg.speed_bps.load(Ordering::Relaxed);
+                                    let avg_spd = avg_w_spd.load(Ordering::Relaxed);
+                                    let rem = {
+                                        let (c, e) = *seg.bounds.lock();
+                                        e.saturating_sub(c)
+                                    };
+                                    if avg_spd > 256 * 1024 && my_spd > 0 && my_spd < avg_spd / 10 && rem > 2 * 1024 * 1024 {
+                                        slow_checks += 1;
+                                        if slow_checks >= 10 {
+                                            stream_err = Some("Rotating slow socket for full bandwidth".to_string());
+                                            break;
+                                        }
+                                    } else {
+                                        slow_checks = 0;
+                                    }
                                 }
                             }
                             Some(Err(e)) => {
@@ -847,6 +931,14 @@ where
                         }
                     }
 
+                    // Always flush any remaining bytes in write_buf before exiting inner stream loop!
+                    if !write_buf.is_empty() {
+                        if let Err(e) = flush_write_buf(&file, &mut write_buf, buf_start_offset, &seg) {
+                            coord.lock().fatal_error = Some(format!("Disk write error: {}", e));
+                            break;
+                        }
+                    }
+
                     if seg_completed_cleanly {
                         *seg.state.lock() = "Finished".to_string();
                         break;
@@ -856,9 +948,12 @@ where
                     }
                     if let Some(err) = stream_err {
                         retries += 1;
+                        // Fresh HTTP client socket to escape throttled/stale CDN TCP route!
+                        if let Ok(fresh_client) = build_client(&headers_clone, use_http1) {
+                            client = fresh_client;
+                        }
                         if retries > MAX_RETRIES_PER_SEG {
-                            let mut c = coord.lock();
-                            c.fatal_error = Some(format!("Stream error: {}", err));
+                            coord.lock().fatal_error = Some(format!("Stream error: {}", err));
                             break;
                         }
                         let written = seg.written_cursor.load(Ordering::Acquire);
@@ -866,8 +961,13 @@ where
                             let mut b = seg.bounds.lock();
                             b.0 = written;
                         }
+                        let wait_ms = if err.contains("watchdog") || err.contains("slow socket") {
+                            150
+                        } else {
+                            (300 * retries as u64).min(10_000)
+                        };
                         tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_millis(300 * retries as u64)) => {},
+                            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {},
                             _ = control.wait_stop() => break,
                         }
                     }
@@ -923,6 +1023,22 @@ where
     Ok((final_ranges, Some(total_size), true))
 }
 
+fn flush_write_buf(
+    file: &File,
+    buf: &mut Vec<u8>,
+    offset: u64,
+    seg: &ActiveSegment,
+) -> std::io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let len = buf.len() as u64;
+    write_at_offset(file, buf, offset)?;
+    buf.clear();
+    seg.written_cursor.store(offset + len, Ordering::Release);
+    Ok(())
+}
+
 fn split_initial_gaps(gaps: Vec<(u64, u64)>, target_parts: usize) -> Vec<(u64, u64)> {
     let total_missing: u64 = gaps.iter().map(|(s, e)| e - s).sum();
     if total_missing == 0 {
@@ -963,8 +1079,7 @@ async fn download_single_stream<F>(
 where
     F: Fn(ProgressSnapshot) + Send + Sync + 'static,
 {
-    let client = build_client(&headers, false)?;
-    let mut start_offset = if resumable {
+    let mut downloaded = if resumable {
         existing_ranges
             .iter()
             .filter(|(s, _)| *s == 0)
@@ -975,103 +1090,162 @@ where
         0
     };
 
-    let mut req = client.get(&url);
-    if resumable && start_offset > 0 {
-        req = req.header(RANGE, format!("bytes={}-", start_offset));
-    }
-
-    let resp = tokio::select! {
-        r = req.send() => r?,
-        _ = control.wait_stop() => {
-            return Ok((existing_ranges, known_total, resumable));
-        }
-    };
-
-    if !resp.status().is_success() {
-        return Err(anyhow!("HTTP {} while downloading", resp.status()));
-    }
-
-    if resp.status().as_u16() == 200 {
-        start_offset = 0;
-    }
-
-    let resp_len = resp
-        .content_length()
-        .map(|cl| cl + start_offset)
-        .or(known_total);
-
-    let mut file = if start_offset > 0 {
-        use std::io::Seek;
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .open(dest_part_path)?;
-        f.seek(std::io::SeekFrom::Start(start_offset))?;
-        f
-    } else {
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(dest_part_path)?
-    };
-
-    let mut downloaded = start_offset;
-    let mut stream = resp.bytes_stream();
-    let mut last_tick = Instant::now();
-    let mut last_bytes = downloaded;
+    let mut resp_len = known_total;
+    let mut retries = 0usize;
 
     loop {
         if control.is_stopped() {
             break;
         }
-        let next_item = tokio::select! {
-            item = stream.next() => item,
+        let client = build_client(&headers, false)?;
+        let mut req = client.get(&url);
+        if resumable && downloaded > 0 {
+            req = req.header(RANGE, format!("bytes={}-", downloaded));
+        }
+
+        let resp = tokio::select! {
+            r = req.send() => r,
             _ = control.wait_stop() => break,
         };
-        match next_item {
-            Some(Ok(chunk)) => {
-                control.task_limiter.acquire(chunk.len(), &control).await;
-                global_limiter.acquire(chunk.len(), &control).await;
-                if control.is_stopped() {
+
+        let resp = match resp {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                let code = r.status().as_u16();
+                retries += 1;
+                let hard = (400..500).contains(&code) && code != 429 && code != 408;
+                if hard || retries > MAX_RETRIES_PER_SEG {
+                    return Err(anyhow!("HTTP {} while downloading", r.status()));
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                    _ = control.wait_stop() => break,
+                }
+                continue;
+            }
+            Err(e) => {
+                retries += 1;
+                if retries > MAX_RETRIES_PER_SEG {
+                    return Err(anyhow!("Connection failed: {}", e));
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                    _ = control.wait_stop() => break,
+                }
+                continue;
+            }
+        };
+
+        if resp.status().as_u16() == 200 {
+            downloaded = 0;
+        }
+        resp_len = resp
+            .content_length()
+            .map(|cl| cl + downloaded)
+            .or(resp_len);
+
+        let mut file = if downloaded > 0 {
+            use std::io::Seek;
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .open(dest_part_path)?;
+            f.seek(std::io::SeekFrom::Start(downloaded))?;
+            f
+        } else {
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(dest_part_path)?
+        };
+
+        let mut stream = resp.bytes_stream();
+        let mut last_tick = Instant::now();
+        let mut last_bytes = downloaded;
+        let mut write_buf = Vec::with_capacity(WRITE_BUFFER_BYTES);
+        let mut interrupted = false;
+
+        loop {
+            if control.is_stopped() {
+                break;
+            }
+            let next_item = tokio::select! {
+                item = stream.next() => Some(item),
+                _ = tokio::time::sleep(Duration::from_secs(STALL_TIMEOUT_SECS)) => None,
+                _ = control.wait_stop() => break,
+            };
+            let item = match next_item {
+                None => {
+                    interrupted = true;
                     break;
                 }
-                file.write_all(&chunk)?;
-                downloaded += chunk.len() as u64;
+                Some(i) => i,
+            };
+            match item {
+                Some(Ok(chunk)) => {
+                    control.task_limiter.acquire(chunk.len(), &control).await;
+                    global_limiter.acquire(chunk.len(), &control).await;
+                    if control.is_stopped() {
+                        break;
+                    }
+                    write_buf.extend_from_slice(&chunk);
+                    if write_buf.len() >= WRITE_BUFFER_BYTES {
+                        file.write_all(&write_buf)?;
+                        write_buf.clear();
+                    }
+                    downloaded += chunk.len() as u64;
+                    retries = 0;
 
-                let now = Instant::now();
-                let dt = now.duration_since(last_tick).as_secs_f64();
-                if dt >= 0.2 {
-                    let speed = ((downloaded - last_bytes) as f64 / dt) as u64;
-                    last_bytes = downloaded;
-                    last_tick = now;
-                    on_progress(ProgressSnapshot {
-                        downloaded_bytes: downloaded,
-                        total_bytes: resp_len,
-                        speed_bps: speed,
-                        active_connections: 1,
-                        completed_ranges: vec![(0, downloaded)],
-                        segments: vec![SegmentSnapshot {
-                            id: 1,
-                            start: 0,
-                            current: downloaded,
-                            end: resp_len.unwrap_or(downloaded),
+                    let now = Instant::now();
+                    let dt = now.duration_since(last_tick).as_secs_f64();
+                    if dt >= 0.2 {
+                        let speed = ((downloaded - last_bytes) as f64 / dt) as u64;
+                        last_bytes = downloaded;
+                        last_tick = now;
+                        on_progress(ProgressSnapshot {
+                            downloaded_bytes: downloaded,
+                            total_bytes: resp_len,
                             speed_bps: speed,
-                            state: "Receiving data...".to_string(),
-                            track: track_label.to_string(),
-                        }],
-                    });
+                            active_connections: 1,
+                            completed_ranges: vec![(0, downloaded)],
+                            segments: vec![SegmentSnapshot {
+                                id: 1,
+                                start: 0,
+                                current: downloaded,
+                                end: resp_len.unwrap_or(downloaded),
+                                speed_bps: speed,
+                                state: "Receiving data...".to_string(),
+                                track: track_label.to_string(),
+                            }],
+                        });
+                    }
                 }
+                Some(Err(_)) => {
+                    interrupted = true;
+                    break;
+                }
+                None => break,
             }
-            Some(Err(e)) => {
-                let _ = file.flush();
-                return Err(anyhow!("Stream interrupted: {}", e));
+        }
+
+        if !write_buf.is_empty() {
+            file.write_all(&write_buf)?;
+        }
+        file.flush()?;
+
+        if control.is_stopped() || !interrupted || !resumable {
+            if interrupted && !resumable && !control.is_stopped() {
+                return Err(anyhow!("Stream interrupted (server does not support resume)"));
             }
-            None => break,
+            break;
+        }
+        retries += 1;
+        if retries > MAX_RETRIES_PER_SEG {
+            return Err(anyhow!("Stream interrupted repeatedly"));
         }
     }
 
-    file.flush()?;
     let final_total = resp_len.or_else(|| {
         if !control.is_stopped() {
             Some(downloaded)
@@ -1137,7 +1311,7 @@ pub fn compute_sha256(path: &Path) -> Result<String> {
     use std::io::Read;
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; 512 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {

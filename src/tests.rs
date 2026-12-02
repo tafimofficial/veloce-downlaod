@@ -185,6 +185,112 @@ async fn test_aggressive_segmented_download_pause_resume_integrity() {
     server.abort();
 }
 
+#[tokio::test]
+async fn test_resilient_recovery_on_transient_errors_and_eof() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let total_len = 2 * 1024 * 1024;
+    let payload: Vec<u8> = (0..total_len).map(|i| ((i * 73 + 11) & 0xff) as u8).collect();
+    let payload = Arc::new(payload);
+    let req_counter = Arc::new(AtomicUsize::new(0));
+
+    let app = Router::new()
+        .route(
+            "/flaky.bin",
+            get(|State((data, cnt)): State<(Arc<Vec<u8>>, Arc<AtomicUsize>)>, headers: HeaderMap| async move {
+                let n = cnt.fetch_add(1, Ordering::Relaxed);
+                let len = data.len();
+                if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                    if let Some(spec) = range_val.strip_prefix("bytes=") {
+                        let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", ""));
+                        let s: usize = s_str.parse().unwrap_or(0);
+                        let e: usize = if e_str.is_empty() {
+                            len - 1
+                        } else {
+                            e_str.parse::<usize>().unwrap_or(len - 1).min(len - 1)
+                        };
+                        // Simulate transient 503 outage on early range calls and truncated premature EOF on others!
+                        if s > 0 && (n == 2 || n == 3 || n == 5) {
+                            return Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .body(Body::empty())
+                                .unwrap();
+                        }
+                        if s > 0 && n == 4 && e > s + 4096 {
+                            let partial = bytes::Bytes::from(data[s..s + 4096].to_vec());
+                            let err_stream = futures_util::stream::iter(vec![
+                                Ok::<bytes::Bytes, std::io::Error>(partial),
+                                Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "simulated tcp drop")),
+                            ]);
+                            return Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(header::ACCEPT_RANGES, "bytes")
+                                .header(header::CONTENT_LENGTH, e - s + 1)
+                                .header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", s, e, len))
+                                .body(Body::from_stream(err_stream))
+                                .unwrap();
+                        }
+                        let slice = data[s..=e].to_vec();
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(header::CONTENT_LENGTH, slice.len())
+                            .header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", s, e, len))
+                            .body(Body::from(slice))
+                            .unwrap();
+                    }
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_LENGTH, len)
+                    .body(Body::from((*data).clone()))
+                    .unwrap()
+            }),
+        )
+        .with_state((payload.clone(), req_counter));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!("velocedm_flaky_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let part_file = tmp_dir.join("flaky.bin.velocepart");
+    let ctrl = Arc::new(TaskControl::new(None));
+    let lim = Arc::new(RateLimiter::new(None));
+
+    let (ranges, tot, _) = download_file_segmented(
+        format!("http://127.0.0.1:{}/flaky.bin", port),
+        &part_file,
+        HashMap::new(),
+        None,
+        true,
+        Vec::new(),
+        8,
+        true,
+        "main",
+        ctrl,
+        lim,
+        |_| {},
+    )
+    .await
+    .expect("Flaky server should recover cleanly");
+
+    assert_eq!(tot, Some(total_len as u64));
+    assert_eq!(ranges, vec![(0, total_len as u64)]);
+
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        compute_sha256(&part_file).unwrap(),
+        hex::encode(Sha256::digest(&*payload))
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    server.abort();
+}
+
 #[test]
 fn test_ffmpeg_detected_on_system() {
     let ff = find_ffmpeg(None);
