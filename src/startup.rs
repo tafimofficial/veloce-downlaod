@@ -42,13 +42,30 @@ pub fn sync_windows_autostart(enabled: bool) -> Result<()> {
     use winreg::RegKey;
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let (key, _) = hkcu.create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")?;
+    let (run_key, _) = hkcu.create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")?;
+    let (approved_key, _) = hkcu.create_subkey(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+    )?;
+
     if enabled {
         let exe = std::env::current_exe()?;
-        let cmd = format!("\"{}\" --tray", exe.to_string_lossy());
-        key.set_value("VeloceDM", &cmd)?;
+        let exe_str = exe.to_string_lossy();
+        // Never overwrite real startup entry with a Cargo test binary or temporary verification folder
+        let low = exe_str.to_ascii_lowercase();
+        if !low.contains("\\target\\debug\\deps\\") && !low.contains("\\appdata\\local\\temp\\") {
+            let cmd = format!("\"{}\" --tray", exe_str);
+            run_key.set_value("VeloceDM", &cmd)?;
+        }
+        // Explicitly mark Enabled (0x02) in Windows Task Manager StartupApproved so Windows boots it!
+        let enabled_bytes: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let val = winreg::RegValue {
+            vtype: RegType::REG_BINARY,
+            bytes: enabled_bytes.to_vec(),
+        };
+        approved_key.set_raw_value("VeloceDM", &val)?;
     } else {
-        let _ = key.delete_value("VeloceDM");
+        let _ = run_key.delete_value("VeloceDM");
+        let _ = approved_key.delete_value("VeloceDM");
     }
     Ok(())
 }
@@ -63,11 +80,25 @@ pub fn is_windows_autostart_enabled() -> bool {
     use winreg::enums::*;
     use winreg::RegKey;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    if let Ok(key) = hkcu.open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run") {
-        let val: Result<String, _> = key.get_value("VeloceDM");
-        return val.is_ok();
+    let has_run = hkcu
+        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
+        .and_then(|k| k.get_value::<String, _>("VeloceDM"))
+        .is_ok();
+    if !has_run {
+        return false;
     }
-    false
+    if let Ok(app_key) = hkcu.open_subkey(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+    ) {
+        if let Ok(raw) = app_key.get_raw_value("VeloceDM") {
+            if let Some(&first) = raw.bytes.first() {
+                if first == 0x03 || first == 0x07 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 #[cfg(not(windows))]

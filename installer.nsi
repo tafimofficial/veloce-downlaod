@@ -56,8 +56,9 @@ Section "Install VeloceDM" SecMain
   CreateShortcut "$SMPROGRAMS\${APPNAME}\Uninstall ${APPNAME}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\icon.ico" 0
   CreateShortcut "$DESKTOP\${APPNAME}.lnk" "$INSTDIR\${EXENAME}" "" "$INSTDIR\icon.ico" 0
 
-  ; Start automatically with Windows (minimized to tray)
+  ; Start automatically with Windows (minimized to tray) and ensure Windows StartupApproved is Enabled (02)
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APPNAME}" '"$INSTDIR\${EXENAME}" --tray'
+  WriteRegBin HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "${APPNAME}" 020000000000000000000000
 
   ; Uninstaller & Apps & Features entry
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -75,6 +76,7 @@ Section "Uninstall"
   nsExec::ExecToLog 'taskkill /F /IM "${EXENAME}" /T'
 
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APPNAME}"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "${APPNAME}"
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}"
   DeleteRegKey HKLM "Software\${APPNAME}"
 
