@@ -18,11 +18,12 @@
     document.getElementById("s-nosleep").checked = !!settings.prevent_sleep_while_downloading;
     document.getElementById("s-theme").value = settings.theme || "dark";
 
-    document.getElementById("s-conns").value = String(settings.default_connections || 16);
+    document.getElementById("s-conns").value = String(settings.default_connections || 32);
     document.getElementById("s-maxconc").value = settings.max_concurrent_downloads || 4;
     document.getElementById("s-glimit").value = settings.global_speed_limit_kbps || 0;
     document.getElementById("s-ffmpeg").value = settings.ffmpeg_path || "";
     document.getElementById("s-http1").checked = !!settings.aggressive_http1_sockets;
+    document.getElementById("s-maxprio").checked = settings.max_bandwidth_priority !== false;
     document.getElementById("ff-detect-info").textContent = sys.ffmpeg_found
       ? `Detected FFmpeg: ${sys.ffmpeg_path}`
       : "FFmpeg not found automatically. Set path above or install FFmpeg to merge YouTube/Facebook HD audio+video.";
@@ -115,13 +116,14 @@
     settings.prevent_sleep_while_downloading = document.getElementById("s-nosleep").checked;
     settings.theme = document.getElementById("s-theme").value;
 
-    settings.default_connections = parseInt(document.getElementById("s-conns").value, 10) || 16;
+    settings.default_connections = parseInt(document.getElementById("s-conns").value, 10) || 32;
     settings.max_concurrent_downloads = Math.max(1, parseInt(document.getElementById("s-maxconc").value, 10) || 4);
     const gl = parseInt(document.getElementById("s-glimit").value, 10) || 0;
     settings.global_speed_limit_kbps = gl > 0 ? gl : null;
     const ff = document.getElementById("s-ffmpeg").value.trim();
     settings.ffmpeg_path = ff || null;
     settings.aggressive_http1_sockets = document.getElementById("s-http1").checked;
+    settings.max_bandwidth_priority = document.getElementById("s-maxprio").checked;
 
     settings.auto_categorize = document.getElementById("s-autocat").checked;
     settings.default_download_dir = document.getElementById("dir-default").value.trim();

@@ -8,6 +8,20 @@ pub struct AppStorage {
     pub settings_file: PathBuf,
 }
 
+/// Upgrades legacy v1.0 settings JSON (one-time schema v2 migration) -> 32 connections & priority boost.
+pub fn upgrade_settings_schema(settings: &mut AppSettings) -> bool {
+    if settings.settings_version >= 2 {
+        return false;
+    }
+    settings.settings_version = 2;
+    if settings.default_connections <= 16 {
+        settings.default_connections = 32;
+    }
+    settings.aggressive_http1_sockets = true;
+    settings.max_bandwidth_priority = true;
+    true
+}
+
 impl AppStorage {
     pub fn new() -> Self {
         let base = dirs::data_local_dir()
@@ -24,7 +38,10 @@ impl AppStorage {
 
     pub fn load_settings(&self) -> AppSettings {
         if let Ok(raw) = std::fs::read_to_string(&self.settings_file) {
-            if let Ok(settings) = serde_json::from_str::<AppSettings>(&raw) {
+            if let Ok(mut settings) = serde_json::from_str::<AppSettings>(&raw) {
+                if upgrade_settings_schema(&mut settings) {
+                    self.save_settings(&settings);
+                }
                 return settings;
             }
         }

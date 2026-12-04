@@ -418,3 +418,134 @@ async fn test_live_youtube_video_audio_download_and_merge() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn test_32_connection_async_disk_pipeline_integrity() {
+    // 16 MB payload downloaded over 32 parallel HTTP/1.1 connections using the dedicated async disk writer
+    let total_len = 16 * 1024 * 1024;
+    let payload: Vec<u8> = (0..total_len)
+        .map(|i| ((i * 19 + (i >> 9)) & 0xff) as u8)
+        .collect();
+    let payload = Arc::new(payload);
+
+    let app = Router::new()
+        .route(
+            "/maxbw.bin",
+            get(|State(data): State<Arc<Vec<u8>>>, headers: HeaderMap| async move {
+                let len = data.len();
+                if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                    if let Some(spec) = range_val.strip_prefix("bytes=") {
+                        let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", ""));
+                        let s: usize = s_str.parse().unwrap_or(0);
+                        let e: usize = if e_str.is_empty() {
+                            len - 1
+                        } else {
+                            e_str.parse::<usize>().unwrap_or(len - 1).min(len - 1)
+                        };
+                        let slice = data[s..=e].to_vec();
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(header::CONTENT_LENGTH, slice.len())
+                            .header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", s, e, len))
+                            .body(Body::from(slice))
+                            .unwrap();
+                    }
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_LENGTH, len)
+                    .body(Body::from((*data).clone()))
+                    .unwrap()
+            }),
+        )
+        .with_state(payload.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!("velocedm_32c_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let part_file = tmp_dir.join("maxbw.bin.velocepart");
+    let ctrl = Arc::new(TaskControl::new(None));
+    let lim = Arc::new(RateLimiter::new(None));
+
+    let (ranges, tot, resumable) = download_file_segmented(
+        format!("http://127.0.0.1:{}/maxbw.bin", port),
+        &part_file,
+        HashMap::new(),
+        None,
+        true,
+        Vec::new(),
+        32,
+        true,
+        "main",
+        ctrl,
+        lim,
+        |_| {},
+    )
+    .await
+    .expect("32-connection download should succeed");
+
+    assert!(resumable);
+    assert_eq!(tot, Some(total_len as u64));
+    assert_eq!(ranges, vec![(0, total_len as u64)]);
+
+    use sha2::{Digest, Sha256};
+    let expected = hex::encode(Sha256::digest(&*payload));
+    let actual = compute_sha256(&part_file).unwrap();
+    assert_eq!(actual, expected);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    server.abort();
+}
+
+#[test]
+fn test_settings_v2_migration_defaults_to_32_connections() {
+    let legacy_json = serde_json::json!({
+        "default_download_dir": "C:\\Users\\T\\Downloads\\VeloceDM",
+        "category_dirs": {},
+        "default_connections": 16,
+        "max_concurrent_downloads": 4,
+        "global_speed_limit_kbps": null,
+        "start_with_windows": true,
+        "auto_start_downloads": true,
+        "show_progress_window_on_start": true,
+        "show_complete_popup": true,
+        "play_complete_sound": true,
+        "monitor_clipboard": false,
+        "intercept_browser_downloads": true,
+        "auto_categorize": true,
+        "aggressive_http1_sockets": true,
+        "prevent_sleep_while_downloading": true,
+        "theme": "dark",
+        "bridge_port": 47890,
+        "ffmpeg_path": null,
+        "scheduler_enabled": false,
+        "scheduler_start_time": null,
+        "scheduler_stop_time": null,
+        "recent_dirs": []
+    });
+
+    let mut s: crate::models::AppSettings = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(s.settings_version, 0);
+    assert!(s.max_bandwidth_priority);
+
+    assert!(crate::storage::upgrade_settings_schema(&mut s));
+    assert_eq!(s.default_connections, 32);
+    assert_eq!(s.settings_version, 2);
+    assert!(!crate::storage::upgrade_settings_schema(&mut s));
+
+    // User manual choice stays preserved once upgraded
+    s.default_connections = 48;
+    assert!(!crate::storage::upgrade_settings_schema(&mut s));
+    assert_eq!(s.default_connections, 48);
+
+    let def = crate::models::AppSettings::default();
+    assert_eq!(def.default_connections, 32);
+    assert!(def.max_bandwidth_priority);
+}

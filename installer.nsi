@@ -2,11 +2,11 @@
 
 !define APPNAME "VeloceDM"
 !define COMPNAME "VeloceDM"
-!define VERSION "1.0.0"
+!define VERSION "1.1.0"
 !define EXENAME "VeloceDM.exe"
 
 Name "${APPNAME} ${VERSION}"
-OutFile "VeloceDM_1.0.0_Setup.exe"
+OutFile "VeloceDM_1.1.0_Setup.exe"
 InstallDir "$PROGRAMFILES64\${APPNAME}"
 InstallDirRegKey HKLM "Software\${APPNAME}" "InstallDir"
 RequestExecutionLevel admin

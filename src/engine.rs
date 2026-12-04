@@ -21,12 +21,16 @@ use std::os::windows::fs::FileExt;
 
 const MIN_SPLIT_BYTES: u64 = 512 * 1024;
 const MIN_CHUNK_BYTES: u64 = 256 * 1024;
-/// Buffer size per worker before flushing to disk (reduces syscalls & NTFS sparse fragmentation on 100-200GB files)
-const WRITE_BUFFER_BYTES: usize = 512 * 1024;
+/// Contiguous 1 MB write buffer per worker handed off asynchronously to dedicated Disk Writer OS thread
+const WRITE_BUFFER_BYTES: usize = 1024 * 1024;
+/// Bounded async write pipeline depth (64 x 1 MB = 64 MB max RAM in-flight) so socket reads never block on disk flush
+const DISK_WRITER_QUEUE_CAP: usize = 64;
 /// Resilient retry budget per segment (resets whenever >= 64 KB healthy data arrives!)
-const MAX_RETRIES_PER_SEG: usize = 40;
-/// Seconds with zero bytes received on a segment before restarting the stalled socket
-const STALL_TIMEOUT_SECS: u64 = 12;
+const MAX_RETRIES_PER_SEG: usize = 50;
+/// Seconds with zero bytes received on a segment before dropping stalled socket & reconnecting
+const STALL_TIMEOUT_SECS: u64 = 6;
+/// Distinct HTTP/2 TCP connection shards so HTTP/2 CDNs still get parallel TCP sockets instead of single-socket multiplexing
+const HTTP2_CLIENT_SHARDS: usize = 8;
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 pub struct RateLimiter {
@@ -183,12 +187,17 @@ pub fn build_client(headers_map: &HashMap<String, String>, force_http1: bool) ->
 
     let mut builder = Client::builder()
         .default_headers(headers)
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(20))
-        .pool_max_idle_per_host(64)
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(12))
+        .pool_max_idle_per_host(128)
+        .pool_idle_timeout(Duration::from_secs(90))
         .tcp_nodelay(true)
-        .tcp_keepalive(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(15))
         .http2_adaptive_window(true)
+        .http2_initial_stream_window_size(Some(4 * 1024 * 1024))
+        .http2_initial_connection_window_size(Some(16 * 1024 * 1024))
+        .http2_keep_alive_interval(Some(Duration::from_secs(10)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::limited(12));
 
     if force_http1 {
@@ -491,6 +500,15 @@ where
         fatal_error: Option<String>,
     }
 
+    enum WriteOp {
+        Write {
+            seg: Arc<ActiveSegment>,
+            offset: u64,
+            data: Vec<u8>,
+        },
+        Fence(tokio::sync::oneshot::Sender<()>),
+    }
+
     let initial_done_bytes: u64 = completed.iter().map(|(s, e)| e - s).sum();
     let coord = Arc::new(Mutex::new(Coordinator {
         pending: VecDeque::from(initial_segments),
@@ -506,6 +524,52 @@ where
     let avg_worker_speed = Arc::new(AtomicU64::new(0));
     let on_progress = Arc::new(on_progress);
 
+    // Pre-build shared HTTP/1.1 client (opens parallel TCP sockets + shares DNS & 1-RTT TLS session cache)
+    // and multi-TCP HTTP/2 fallback shards (prevents collapsing 32 workers onto 1 HTTP/2 TCP socket).
+    let shared_http1_client = Arc::new(build_client(&headers, true)?);
+    let h2_shard_count = worker_count.clamp(1, HTTP2_CLIENT_SHARDS);
+    let mut h2_shards = Vec::with_capacity(h2_shard_count);
+    for _ in 0..h2_shard_count {
+        h2_shards.push(Arc::new(build_client(&headers, false)?));
+    }
+    let h2_shards = Arc::new(h2_shards);
+
+    // Dedicated OS Disk Writer thread: socket readers NEVER block on NTFS seek_write syscalls!
+    let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel::<WriteOp>(DISK_WRITER_QUEUE_CAP);
+    let writer_failed = Arc::new(AtomicBool::new(false));
+    let writer_failed_bg = writer_failed.clone();
+    let file_writer = file.clone();
+    let coord_writer = coord.clone();
+    let writer_handle = std::thread::Builder::new()
+        .name("velocedm-disk-writer".to_string())
+        .spawn(move || {
+            crate::startup::boost_current_thread_io();
+            while let Some(op) = writer_rx.blocking_recv() {
+                match op {
+                    WriteOp::Write { seg, offset, data } => {
+                        if writer_failed_bg.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        match write_at_offset(&file_writer, &data, offset) {
+                            Ok(()) => {
+                                seg.written_cursor
+                                    .store(offset + data.len() as u64, Ordering::Release);
+                            }
+                            Err(e) => {
+                                writer_failed_bg.store(true, Ordering::Release);
+                                coord_writer.lock().fatal_error =
+                                    Some(format!("Disk write error: {}", e));
+                            }
+                        }
+                    }
+                    WriteOp::Fence(tx) => {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        })
+        .map_err(|e| anyhow!("Failed to spawn disk writer thread: {}", e))?;
+
     let ticker_done = Arc::new(AtomicBool::new(false));
     let ticker_flag = ticker_done.clone();
     let coord_t = coord.clone();
@@ -518,7 +582,10 @@ where
     let ticker_handle = tokio::spawn(async move {
         let mut last_total = total_dl_t.load(Ordering::Relaxed);
         let mut last_tick = Instant::now();
-        let mut smoothed_speed: f64 = 0.0;
+        // 5 x 200ms rolling 1.0s window eliminates jitter & shows rock-steady sustained wire throughput
+        let mut ring: [(u64, f64); 5] = [(0, 0.2); 5];
+        let mut ring_idx = 0usize;
+        let mut ring_len = 0usize;
 
         while !ticker_flag.load(Ordering::Relaxed) && !ctrl_t.is_stopped() {
             tokio::select! {
@@ -535,15 +602,17 @@ where
             let cur_total = total_dl_t.load(Ordering::Relaxed);
             let delta = cur_total.saturating_sub(last_total);
             last_total = cur_total;
-            let inst_speed = (delta as f64) / dt;
-            smoothed_speed = if smoothed_speed < 1.0 {
-                inst_speed
-            } else {
-                smoothed_speed * 0.65 + inst_speed * 0.35
-            };
+
+            ring[ring_idx] = (delta, dt);
+            ring_idx = (ring_idx + 1) % ring.len();
+            ring_len = (ring_len + 1).min(ring.len());
+            let (win_bytes, win_dt): (u64, f64) = ring[..ring_len]
+                .iter()
+                .fold((0u64, 0.0f64), |acc, &(b, t)| (acc.0 + b, acc.1 + t));
+            let rolling_speed = (win_bytes as f64 / win_dt.max(0.05)) as u64;
 
             let aw = active_w_t.load(Ordering::Relaxed).max(1) as u64;
-            avg_w_t.store((smoothed_speed as u64) / aw, Ordering::Relaxed);
+            avg_w_t.store(rolling_speed / aw, Ordering::Relaxed);
 
             let (segments, ranges_snap) = {
                 let c = coord_t.lock();
@@ -552,13 +621,16 @@ where
                     .iter()
                     .map(|s| {
                         let b = s.bytes_in_window.swap(0, Ordering::Relaxed);
-                        s.speed_bps.store(((b as f64) / dt) as u64, Ordering::Relaxed);
+                        let inst = ((b as f64) / dt) as u64;
+                        let prev = s.speed_bps.load(Ordering::Relaxed);
+                        let smooth = if prev == 0 { inst } else { (prev + inst) / 2 };
+                        s.speed_bps.store(smooth, Ordering::Relaxed);
                         s.snapshot()
                     })
                     .collect();
                 let mut r = c.completed_ranges.clone();
                 for s in &c.active {
-                    let written = s.written_cursor.load(Ordering::Relaxed);
+                    let written = s.written_cursor.load(Ordering::Acquire);
                     if written > s.start {
                         r.push((s.start, written));
                     }
@@ -570,7 +642,7 @@ where
             cb_t(ProgressSnapshot {
                 downloaded_bytes: cur_total.min(total_size),
                 total_bytes: Some(total_size),
-                speed_bps: smoothed_speed as u64,
+                speed_bps: rolling_speed,
                 active_connections: active_w_t.load(Ordering::Relaxed) as u8,
                 completed_ranges: ranges_snap,
                 segments,
@@ -578,11 +650,38 @@ where
         }
     });
 
+    async fn flush_and_fence(
+        writer_tx: &tokio::sync::mpsc::Sender<WriteOp>,
+        seg: &Arc<ActiveSegment>,
+        write_buf: &mut Vec<u8>,
+        offset: u64,
+        writer_failed: &AtomicBool,
+    ) -> bool {
+        if !write_buf.is_empty() {
+            let chunk = std::mem::replace(write_buf, Vec::with_capacity(WRITE_BUFFER_BYTES));
+            if writer_tx
+                .send(WriteOp::Write {
+                    seg: seg.clone(),
+                    offset,
+                    data: chunk,
+                })
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if writer_tx.send(WriteOp::Fence(tx)).await.is_err() {
+            return false;
+        }
+        let _ = rx.await;
+        !writer_failed.load(Ordering::Acquire)
+    }
+
     let mut handles = Vec::with_capacity(worker_count);
-    for _w_idx in 0..worker_count {
+    for w_idx in 0..worker_count {
         let target_url = target_url.clone();
-        let headers_clone = headers.clone();
-        let file = file.clone();
         let coord = coord.clone();
         let control = control.clone();
         let global_limiter = global_limiter.clone();
@@ -590,16 +689,14 @@ where
         let active_w = active_workers.clone();
         let avg_w_spd = avg_worker_speed.clone();
         let track_str = track_label.to_string();
+        let writer_tx_w = writer_tx.clone();
+        let writer_failed_w = writer_failed.clone();
+        let http1_c = shared_http1_client.clone();
+        let h2_c = h2_shards[w_idx % h2_shards.len()].clone();
 
         let h = tokio::spawn(async move {
             let mut use_http1 = force_http1;
-            let mut client = match build_client(&headers_clone, use_http1) {
-                Ok(c) => c,
-                Err(e) => {
-                    coord.lock().fatal_error = Some(e.to_string());
-                    return;
-                }
-            };
+            let mut client = if use_http1 { http1_c.clone() } else { h2_c.clone() };
 
             'outer: loop {
                 if control.is_stopped() {
@@ -755,21 +852,20 @@ where
                                     Some(format!("HTTP {} from server", code));
                                 break;
                             }
-                            let backoff_secs = (1u64 << (retries.min(4) - 1)).min(15);
+                            let jitter_ms = ((w_idx % 8) as u64) * 120;
+                            let backoff_ms = ((1u64 << (retries.min(4) - 1)) * 600).min(12_000) + jitter_ms;
                             tokio::select! {
-                                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {},
+                                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {},
                                 _ = control.wait_stop() => break,
                             }
                             continue;
                         }
                         Some(Err(e)) => {
                             retries += 1;
-                            // If HTTP/1.1 forced mode failed on ALPN/connect, automatically fall back to HTTP/2 client
+                            // If HTTP/1.1 forced mode failed on ALPN/connect, switch this worker to sharded HTTP/2 client
                             if use_http1 && retries >= 2 {
                                 use_http1 = false;
-                            }
-                            if let Ok(fresh_client) = build_client(&headers_clone, use_http1) {
-                                client = fresh_client;
+                                client = h2_c.clone();
                             }
                             if retries > MAX_RETRIES_PER_SEG {
                                 *seg.state.lock() = "Network Error".to_string();
@@ -777,9 +873,10 @@ where
                                     Some(format!("Connection failed: {}", e));
                                 break;
                             }
-                            let backoff_secs = (1u64 << (retries.min(4) - 1)).min(15);
+                            let jitter_ms = ((w_idx % 8) as u64) * 100;
+                            let backoff_ms = ((1u64 << (retries.min(4) - 1)) * 500).min(10_000) + jitter_ms;
                             tokio::select! {
-                                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {},
+                                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {},
                                 _ = control.wait_stop() => break,
                             }
                             continue;
@@ -791,7 +888,7 @@ where
                     let mut seg_completed_cleanly = false;
                     let mut stream_err: Option<String> = None;
 
-                    // 512 KB contiguous write buffer to eliminate NTFS sparse fragmentation & unlock SSD throughput on 100-200GB files
+                    // 1 MB contiguous double-buffered write queue to saturate network & eliminate NTFS stalls
                     let mut write_buf = Vec::with_capacity(WRITE_BUFFER_BYTES);
                     let mut buf_start_offset = req_start;
                     let mut bytes_since_connect = 0u64;
@@ -869,13 +966,26 @@ where
                                 if write_buf.is_empty() {
                                     buf_start_offset = write_offset;
                                 }
-                                // Handle edge case if offset wasn't contiguous (e.g. shouldn't happen, but safe)
+                                // Handle offset jump safely by flushing existing contiguous buffer asynchronously
                                 if buf_start_offset + (write_buf.len() as u64) != write_offset {
-                                    if let Err(e) = flush_write_buf(&file, &mut write_buf, buf_start_offset, &seg) {
-                                        coord.lock().fatal_error = Some(format!("Disk write error: {}", e));
+                                    let chunk = std::mem::replace(
+                                        &mut write_buf,
+                                        Vec::with_capacity(WRITE_BUFFER_BYTES),
+                                    );
+                                    let off = buf_start_offset;
+                                    buf_start_offset = write_offset;
+                                    if writer_tx_w
+                                        .send(WriteOp::Write {
+                                            seg: seg.clone(),
+                                            offset: off,
+                                            data: chunk,
+                                        })
+                                        .await
+                                        .is_err()
+                                        || writer_failed_w.load(Ordering::Acquire)
+                                    {
                                         break;
                                     }
-                                    buf_start_offset = write_offset;
                                 }
 
                                 write_buf.extend_from_slice(&chunk[..to_write]);
@@ -883,9 +993,24 @@ where
                                     .fetch_add(to_write as u64, Ordering::Relaxed);
                                 total_dl.fetch_add(to_write as u64, Ordering::Relaxed);
 
-                                if write_buf.len() >= WRITE_BUFFER_BYTES || finished_now {
-                                    if let Err(e) = flush_write_buf(&file, &mut write_buf, buf_start_offset, &seg) {
-                                        coord.lock().fatal_error = Some(format!("Disk write error: {}", e));
+                                if write_buf.len() >= WRITE_BUFFER_BYTES {
+                                    let chunk = std::mem::replace(
+                                        &mut write_buf,
+                                        Vec::with_capacity(WRITE_BUFFER_BYTES),
+                                    );
+                                    let off = buf_start_offset;
+                                    buf_start_offset += chunk.len() as u64;
+                                    // Async handoff: returns immediately so TCP socket drains at full speed!
+                                    if writer_tx_w
+                                        .send(WriteOp::Write {
+                                            seg: seg.clone(),
+                                            offset: off,
+                                            data: chunk,
+                                        })
+                                        .await
+                                        .is_err()
+                                        || writer_failed_w.load(Ordering::Acquire)
+                                    {
                                         break;
                                     }
                                 }
@@ -895,7 +1020,7 @@ where
                                     break;
                                 }
 
-                                // Slow-socket detector: if this worker is <10% of avg worker speed for 10+ secs on big remaining chunk, rotate socket!
+                                // Aggressive slow-socket detector: rotate any worker running <25% of peer avg for 4s
                                 if last_slow_check.elapsed() >= Duration::from_secs(1) && bytes_since_connect > 512 * 1024 {
                                     last_slow_check = Instant::now();
                                     let my_spd = seg.speed_bps.load(Ordering::Relaxed);
@@ -904,9 +1029,9 @@ where
                                         let (c, e) = *seg.bounds.lock();
                                         e.saturating_sub(c)
                                     };
-                                    if avg_spd > 256 * 1024 && my_spd > 0 && my_spd < avg_spd / 10 && rem > 2 * 1024 * 1024 {
+                                    if avg_spd > 48 * 1024 && my_spd > 0 && my_spd < avg_spd / 4 && rem > 1024 * 1024 {
                                         slow_checks += 1;
-                                        if slow_checks >= 10 {
+                                        if slow_checks >= 4 {
                                             stream_err = Some("Rotating slow socket for full bandwidth".to_string());
                                             break;
                                         }
@@ -931,12 +1056,20 @@ where
                         }
                     }
 
-                    // Always flush any remaining bytes in write_buf before exiting inner stream loop!
-                    if !write_buf.is_empty() {
-                        if let Err(e) = flush_write_buf(&file, &mut write_buf, buf_start_offset, &seg) {
-                            coord.lock().fatal_error = Some(format!("Disk write error: {}", e));
-                            break;
-                        }
+                    // Drop stream explicitly before syncing queued buffers so incomplete HTTP/1.1 sockets close cleanly
+                    drop(stream);
+
+                    // Flush remaining buffer & wait for dedicated writer fence before inspecting written_cursor
+                    if !flush_and_fence(
+                        &writer_tx_w,
+                        &seg,
+                        &mut write_buf,
+                        buf_start_offset,
+                        &writer_failed_w,
+                    )
+                    .await
+                    {
+                        break;
                     }
 
                     if seg_completed_cleanly {
@@ -948,10 +1081,6 @@ where
                     }
                     if let Some(err) = stream_err {
                         retries += 1;
-                        // Fresh HTTP client socket to escape throttled/stale CDN TCP route!
-                        if let Ok(fresh_client) = build_client(&headers_clone, use_http1) {
-                            client = fresh_client;
-                        }
                         if retries > MAX_RETRIES_PER_SEG {
                             coord.lock().fatal_error = Some(format!("Stream error: {}", err));
                             break;
@@ -962,9 +1091,9 @@ where
                             b.0 = written;
                         }
                         let wait_ms = if err.contains("watchdog") || err.contains("slow socket") {
-                            150
+                            50
                         } else {
-                            (300 * retries as u64).min(10_000)
+                            (200 * retries as u64).min(6_000)
                         };
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {},
@@ -993,10 +1122,16 @@ where
         let _ = h.await;
     }
 
+    drop(writer_tx);
+    let file_for_sync = file.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = writer_handle.join();
+        let _ = file_for_sync.sync_data();
+    })
+    .await;
+
     ticker_done.store(true, Ordering::Relaxed);
     let _ = ticker_handle.await;
-
-    let _ = file.sync_data();
 
     let (final_ranges, err_opt) = {
         let mut c = coord.lock();
@@ -1021,22 +1156,6 @@ where
     }
 
     Ok((final_ranges, Some(total_size), true))
-}
-
-fn flush_write_buf(
-    file: &File,
-    buf: &mut Vec<u8>,
-    offset: u64,
-    seg: &ActiveSegment,
-) -> std::io::Result<()> {
-    if buf.is_empty() {
-        return Ok(());
-    }
-    let len = buf.len() as u64;
-    write_at_offset(file, buf, offset)?;
-    buf.clear();
-    seg.written_cursor.store(offset + len, Ordering::Release);
-    Ok(())
 }
 
 fn split_initial_gaps(gaps: Vec<(u64, u64)>, target_parts: usize) -> Vec<(u64, u64)> {
@@ -1092,13 +1211,13 @@ where
 
     let mut resp_len = known_total;
     let mut retries = 0usize;
+    let single_client = build_client(&headers, false)?;
 
     loop {
         if control.is_stopped() {
             break;
         }
-        let client = build_client(&headers, false)?;
-        let mut req = client.get(&url);
+        let mut req = single_client.get(&url);
         if resumable && downloaded > 0 {
             req = req.header(RANGE, format!("bytes={}-", downloaded));
         }
@@ -1118,7 +1237,7 @@ where
                     return Err(anyhow!("HTTP {} while downloading", r.status()));
                 }
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                    _ = tokio::time::sleep(Duration::from_millis(400)) => {},
                     _ = control.wait_stop() => break,
                 }
                 continue;
@@ -1129,7 +1248,7 @@ where
                     return Err(anyhow!("Connection failed: {}", e));
                 }
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                    _ = tokio::time::sleep(Duration::from_millis(350)) => {},
                     _ = control.wait_stop() => break,
                 }
                 continue;

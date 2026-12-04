@@ -141,7 +141,7 @@ async fn handle_health(State(mgr): State<Arc<DownloadManager>>) -> Json<HealthRe
     Json(HealthResponse {
         ok: true,
         app: "VeloceDM",
-        version: "1.0.0",
+        version: "1.1.0",
         active_count,
         total_count: tasks.len(),
         total_speed_bps,

@@ -70,7 +70,7 @@ impl DownloadManager {
                 tick_count += 1;
 
                 // Check scheduler window if enabled
-                let (sched_on, start_str, stop_str, max_conc, prevent_sleep) = {
+                let (sched_on, start_str, stop_str, max_conc, prevent_sleep, max_bw_prio) = {
                     let s = mgr.settings.read();
                     (
                         s.scheduler_enabled,
@@ -78,6 +78,7 @@ impl DownloadManager {
                         s.scheduler_stop_time.clone(),
                         s.max_concurrent_downloads.max(1),
                         s.prevent_sleep_while_downloading,
+                        s.max_bandwidth_priority,
                     )
                 };
 
@@ -124,6 +125,7 @@ impl DownloadManager {
                 if prevent_sleep {
                     startup::set_prevent_sleep(active_cnt > 0);
                 }
+                startup::set_download_priority_boost(active_cnt > 0 && max_bw_prio);
 
                 if let Some(id) = next_queued_id {
                     let _ = mgr.start_task_execution(&id);

@@ -41,9 +41,9 @@
       <select id="s-conns" style="max-width:220px;">
         <option value="4">4 connections</option>
         <option value="8">8 connections</option>
-        <option value="16">16 connections (IDM Standard)</option>
+        <option value="16">16 connections (Standard)</option>
         <option value="24">24 connections (Turbo)</option>
-        <option value="32">32 connections (Aggressive)</option>
+        <option value="32" selected>32 connections (Aggressive / Recommended)</option>
         <option value="48">48 connections (Extreme)</option>
         <option value="64">64 connections (Max Bandwidth)</option>
       </select>
@@ -62,7 +62,8 @@
         <input type="text" id="s-ffmpeg" placeholder="Auto-detected from PATH / WinGet / AppData" />
       </div>
     </div>
-    <label><input type="checkbox" id="s-http1" /> Aggressive Multi-TCP Socket Mode (opens independent TCP sockets per segment to bypass CDN per-connection throttling)</label>
+    <label><input type="checkbox" id="s-http1" /> Aggressive Multi-TCP Socket Mode (opens independent TCP sockets per segment to bypass CDN throttling &amp; dominate shared links)</label>
+    <label><input type="checkbox" id="s-maxprio" /> Max-Bandwidth OS Priority Mode (disables Windows Efficiency throttling &amp; prioritizes download I/O while active)</label>
     <div id="ff-detect-info" style="font-size:12px;color:var(--text-muted);"></div>
   </div>
 

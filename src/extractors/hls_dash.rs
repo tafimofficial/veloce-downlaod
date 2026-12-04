@@ -88,7 +88,8 @@ where
     let done_count = Arc::new(AtomicUsize::new(0));
     let downloaded_bytes = Arc::new(AtomicU64::new(0));
     let on_progress = Arc::new(on_progress);
-    let conns = (max_connections as usize).clamp(1, 16);
+    let conns = (max_connections as usize).clamp(1, 32);
+    let started_at = std::time::Instant::now();
 
     let indexed: Vec<(usize, String)> = seg_urls.into_iter().enumerate().collect();
     let results: Vec<Result<(usize, std::path::PathBuf)>> = stream::iter(indexed)
@@ -120,21 +121,23 @@ where
                         let mut combined = Vec::with_capacity(init.len() + bytes.len());
                         combined.extend_from_slice(init);
                         combined.extend_from_slice(&bytes);
-                        std::fs::write(&seg_file, &combined)?;
+                        tokio::fs::write(&seg_file, &combined).await?;
                     } else {
-                        std::fs::write(&seg_file, &bytes)?;
+                        tokio::fs::write(&seg_file, &bytes).await?;
                     }
                     downloaded_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                } else if let Ok(meta) = std::fs::metadata(&seg_file) {
+                } else if let Ok(meta) = tokio::fs::metadata(&seg_file).await {
                     downloaded_bytes.fetch_add(meta.len(), Ordering::Relaxed);
                 }
                 let d = done_count.fetch_add(1, Ordering::Relaxed) + 1;
                 let dl = downloaded_bytes.load(Ordering::Relaxed);
+                let elapsed = started_at.elapsed().as_secs_f64().max(0.2);
+                let speed_bps = (dl as f64 / elapsed) as u64;
                 let est_total = (dl as f64 / d as f64 * total_segs as f64) as u64;
                 on_progress(ProgressSnapshot {
                     downloaded_bytes: dl,
                     total_bytes: Some(est_total.max(dl)),
-                    speed_bps: 0,
+                    speed_bps,
                     active_connections: conns as u8,
                     completed_ranges: vec![(0, dl)],
                     segments: vec![SegmentSnapshot {
@@ -142,7 +145,7 @@ where
                         start: 0,
                         current: d as u64,
                         end: total_segs as u64,
-                        speed_bps: 0,
+                        speed_bps,
                         state: format!("Segment {}/{}", d, total_segs),
                         track: "hls".to_string(),
                     }],

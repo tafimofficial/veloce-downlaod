@@ -221,6 +221,68 @@ pub fn set_prevent_sleep(prevent: bool) {
 #[cfg(not(windows))]
 pub fn set_prevent_sleep(_prevent: bool) {}
 
+/// Boosts Windows process priority and disables Efficiency Mode / Power Throttling (EcoQoS)
+/// while downloads are active so background tray transfers never get throttled and stay at full wire speed.
+#[cfg(windows)]
+pub fn set_download_priority_boost(active: bool) {
+    use std::sync::atomic::{AtomicI8, Ordering};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
+        ABOVE_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    };
+
+    static LAST_STATE: AtomicI8 = AtomicI8::new(-1);
+    let target: i8 = if active { 1 } else { 0 };
+    if LAST_STATE.swap(target, Ordering::Relaxed) == target {
+        return;
+    }
+
+    unsafe {
+        let proc = GetCurrentProcess();
+        let class = if active {
+            ABOVE_NORMAL_PRIORITY_CLASS
+        } else {
+            NORMAL_PRIORITY_CLASS
+        };
+        let _ = SetPriorityClass(proc, class);
+
+        // Explicitly turn OFF EcoQoS / Power Throttling when downloading (ControlMask = EXEC_SPEED, StateMask = 0)
+        let mut pps = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: if active {
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            } else {
+                0
+            },
+            StateMask: 0,
+        };
+        let _ = SetProcessInformation(
+            proc,
+            ProcessPowerThrottling,
+            &mut pps as *mut _ as *mut core::ffi::c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_download_priority_boost(_active: bool) {}
+
+/// Raises the current OS worker thread priority slightly (used by the async disk writer thread).
+#[cfg(windows)]
+pub fn boost_current_thread_io() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn boost_current_thread_io() {}
+
 pub fn sleep_pc() -> Result<()> {
     #[cfg(windows)]
     {

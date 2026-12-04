@@ -188,6 +188,10 @@ pub struct AppSettings {
     pub intercept_browser_downloads: bool,
     pub auto_categorize: bool,
     pub aggressive_http1_sockets: bool,
+    #[serde(default = "default_true")]
+    pub max_bandwidth_priority: bool,
+    #[serde(default)]
+    pub settings_version: u32,
     pub prevent_sleep_while_downloading: bool,
     pub theme: String,
     pub bridge_port: u16,
@@ -238,7 +242,7 @@ impl Default for AppSettings {
         Self {
             default_download_dir: base_str.clone(),
             category_dirs,
-            default_connections: 16,
+            default_connections: 32,
             max_concurrent_downloads: 4,
             global_speed_limit_kbps: None,
             start_with_windows: true,
@@ -250,6 +254,8 @@ impl Default for AppSettings {
             intercept_browser_downloads: true,
             auto_categorize: true,
             aggressive_http1_sockets: true,
+            max_bandwidth_priority: true,
+            settings_version: 2,
             prevent_sleep_while_downloading: true,
             theme: "dark".to_string(),
             bridge_port: 47890,

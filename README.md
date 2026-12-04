@@ -4,7 +4,7 @@ A fast, IDM-inspired Windows download manager built in **Rust** (`tokio`, `reqwe
 
 ## Key Features
 
-- **Aggressive Multi-Segment Engine:** Dynamic in-half work-stealing HTTP Range segmentation (default `16` threads, configurable up to `48`/`64`) with independent HTTP/1.1 TCP sockets (`http1_only`) and instant `watch`-based Pause/Resume across restarts.
+- **Max-Bandwidth Multi-Segment Engine:** Non-blocking async OS disk-writer pipeline + dynamic in-half work-stealing HTTP Range segmentation (default `32` threads, configurable up to `48`/`64`) with independent HTTP/1.1 TCP sockets (`http1_only`), sharded HTTP/2 fallback, 1-RTT shared TLS session cache, 6s anti-stall rotation, Windows EcoQoS/Priority Boost, and instant `watch`-based Pause/Resume.
 - **NTFS Sparse File Allocation:** Uses Windows `FSCTL_SET_SPARSE` during download so storage is allocated gradually as data arrives instead of locking the full file size upfront.
 - **Platform Extractors & Lossless Muxing:**
   - **YouTube:** Native Innertube extraction (up to 4K/60fps) + automatic `403`/expiry recovery + concurrent separate Video & Audio download merged via FFmpeg (`-c copy`), plus MP3 320k conversion and playlist batch support.
@@ -21,7 +21,7 @@ A fast, IDM-inspired Windows download manager built in **Rust** (`tokio`, `reqwe
 
 Download the latest assets from [Releases](https://github.com/tafimofficial/veloce-downlaod/releases):
 
-1. **`VeloceDM_1.0.0_Setup.exe`** — Native Windows Installer (recommended). Installs `VeloceDM.exe`, Desktop/Start Menu shortcuts, Windows Startup, and `extension/`.
+1. **`VeloceDM_1.1.0_Setup.exe`** — Native Windows Installer (recommended). Installs `VeloceDM.exe`, Desktop/Start Menu shortcuts, Windows Startup, and `extension/`.
 2. **`VeloceDM.exe`** — Standalone portable executable.
 3. **`VeloceDM-Extension.zip`** — Browser Extension for Chrome, Edge, Brave, and Opera.
 

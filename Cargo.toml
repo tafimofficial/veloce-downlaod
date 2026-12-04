@@ -1,6 +1,6 @@
 [package]
 name = "veloce-dm"
-version = "1.0.0"
+version = "1.1.0"
 description = "VeloceDM - High-Speed Aggressive Multi-Segment Download Manager"
 authors = ["VeloceDM"]
 edition = "2021"
@@ -44,6 +44,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Power",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

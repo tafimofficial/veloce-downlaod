@@ -16,7 +16,7 @@
   async function init() {
     settings = await applyThemeFromSettings();
     if (settings) {
-      connsSelect.value = String(settings.default_connections || 16);
+      connsSelect.value = String(settings.default_connections || 32);
       dirInput.value = settings.default_download_dir || "";
     }
 
@@ -166,7 +166,7 @@
       filename: fname,
       save_dir: dirInput.value.trim(),
       category: catSelect.value,
-      connections: parseInt(connsSelect.value, 10) || 16,
+      connections: parseInt(connsSelect.value, 10) || 32,
       start_immediately: startNow,
       completion_action: null,
       speed_limit_kbps: null,

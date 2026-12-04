@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "VeloceDM Integration Module",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "IDM-style aggressive download interception & YouTube/Facebook/HTML5 video stream sniffer for VeloceDM.",
   "permissions": [
     "downloads",
