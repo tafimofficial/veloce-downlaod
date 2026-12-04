@@ -87,26 +87,41 @@
   <!-- Browser Extension -->
   <div id="tab-extension" class="card" style="display:none;flex-direction:column;gap:10px;">
     <div style="display:flex;justify-content:space-between;align-items:center;">
-      <strong>VeloceDM Chrome / Edge / Brave Extension (Manifest V3)</strong>
+      <strong>Browser Integration (Chrome, Edge, Brave, Opera &amp; Firefox)</strong>
       <span id="ext-conn-badge" class="plat-badge">Checking...</span>
     </div>
     <p style="margin:0;font-size:12.5px;color:var(--text-muted);">
-      The extension intercepts browser downloads, sniffs YouTube &amp; Facebook DASH video/audio streams, and renders the floating "Download this video" panel over players.
+      Intercepts browser downloads and captures YouTube, Facebook &amp; HTML5 video/audio streams directly into VeloceDM.
     </p>
-    <div style="font-size:12px;"><b>Extension Folder (Auto-Extracted):</b></div>
+    <div style="font-size:12px;"><b>Chrome / Edge / Brave / Opera Folder (Manifest V3):</b></div>
     <div class="input-row">
       <input type="text" id="ext-path-box" readonly />
-      <button class="btn primary" id="btn-open-ext">Open Extension Folder</button>
+      <button class="btn primary" id="btn-open-ext">Open Folder</button>
     </div>
-    <ol style="margin:6px 0 0 18px;padding:0;font-size:12.5px;color:var(--text-muted);line-height:1.7;">
-      <li>Open <code>chrome://extensions</code> (or <code>edge://extensions</code>) in your browser.</li>
-      <li>Turn ON <b>Developer mode</b> (top-right toggle).</li>
-      <li>Click <b>Load unpacked</b> and select the extension folder above.</li>
+    <ol style="margin:2px 0 0 18px;padding:0;font-size:12px;color:var(--text-muted);line-height:1.6;">
+      <li>Open <code>chrome://extensions</code>, <code>edge://extensions</code>, <code>brave://extensions</code>, or <code>opera://extensions</code>.</li>
+      <li>Turn ON <b>Developer mode</b>, click <b>Load unpacked</b>, and pick the folder above.</li>
     </ol>
-    <div style="display:flex;gap:8px;margin-top:4px;">
-      <button class="btn" id="btn-copy-chrome">Copy chrome://extensions</button>
-      <button class="btn" id="btn-copy-edge">Copy edge://extensions</button>
-      <button class="btn" id="btn-export-custom">Export Extension to Custom Folder...</button>
+    <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:2px;">
+      <button class="btn" id="btn-copy-chrome">Copy chrome://</button>
+      <button class="btn" id="btn-copy-edge">Copy edge://</button>
+      <button class="btn" id="btn-copy-brave">Copy brave://</button>
+      <button class="btn" id="btn-copy-opera">Copy opera://</button>
+      <button class="btn" id="btn-export-custom">Export Chromium...</button>
+    </div>
+
+    <div style="font-size:12px;margin-top:6px;"><b>Mozilla Firefox Folder (Manifest V2, Firefox 128+):</b></div>
+    <div class="input-row">
+      <input type="text" id="ff-ext-path-box" readonly />
+      <button class="btn primary" id="btn-open-ff-ext">Open Folder</button>
+    </div>
+    <ol style="margin:2px 0 0 18px;padding:0;font-size:12px;color:var(--text-muted);line-height:1.6;">
+      <li>Open <code>about:debugging#/runtime/this-firefox</code> in Firefox.</li>
+      <li>Click <b>Load Temporary Add-on...</b> and select <code>manifest.json</code> inside the Firefox folder above.</li>
+    </ol>
+    <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:2px;">
+      <button class="btn" id="btn-copy-firefox">Copy about:debugging</button>
+      <button class="btn" id="btn-export-firefox">Export Firefox...</button>
     </div>
   </div>
 

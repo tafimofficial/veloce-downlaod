@@ -1,6 +1,6 @@
 [package]
 name = "veloce-dm"
-version = "1.1.0"
+version = "1.1.1"
 description = "VeloceDM - High-Speed Aggressive Multi-Segment Download Manager"
 authors = ["VeloceDM"]
 edition = "2021"

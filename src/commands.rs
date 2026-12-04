@@ -20,6 +20,7 @@ pub struct SystemStatusInfo {
     pub bridge_port: u16,
     pub disk_free_bytes: Option<u64>,
     pub default_ext_dir: String,
+    pub firefox_ext_dir: String,
     pub autostart_enabled: bool,
 }
 
@@ -57,6 +58,8 @@ pub fn get_system_status(
     let free = startup::get_disk_free_bytes(&PathBuf::from(&dir));
     let ext_dir = startup::default_extension_export_dir();
     let _ = startup::export_extension_to_dir(&ext_dir);
+    let ff_ext_dir = startup::default_firefox_extension_export_dir();
+    let _ = startup::export_firefox_extension_to_dir(&ff_ext_dir);
 
     SystemStatusInfo {
         ffmpeg_found: ff.is_some(),
@@ -65,6 +68,7 @@ pub fn get_system_status(
         bridge_port: s.bridge_port,
         disk_free_bytes: free,
         default_ext_dir: ext_dir.to_string_lossy().to_string(),
+        firefox_ext_dir: ff_ext_dir.to_string_lossy().to_string(),
         autostart_enabled: startup::is_windows_autostart_enabled(),
     }
 }
@@ -243,11 +247,23 @@ pub fn open_directory(dir: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn export_browser_extension(dir: Option<String>) -> Result<String, String> {
-    let target = dir
-        .map(PathBuf::from)
-        .unwrap_or_else(startup::default_extension_export_dir);
-    startup::export_extension_to_dir(&target).map_err(|e| e.to_string())?;
+pub fn export_browser_extension(dir: Option<String>, browser: Option<String>) -> Result<String, String> {
+    let is_ff = browser
+        .as_deref()
+        .map(|b| b.eq_ignore_ascii_case("firefox"))
+        .unwrap_or(false);
+    let target = dir.map(PathBuf::from).unwrap_or_else(|| {
+        if is_ff {
+            startup::default_firefox_extension_export_dir()
+        } else {
+            startup::default_extension_export_dir()
+        }
+    });
+    if is_ff {
+        startup::export_firefox_extension_to_dir(&target).map_err(|e| e.to_string())?;
+    } else {
+        startup::export_extension_to_dir(&target).map_err(|e| e.to_string())?;
+    }
     let _ = startup::open_folder(&target);
     Ok(target.to_string_lossy().to_string())
 }

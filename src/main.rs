@@ -66,6 +66,7 @@ fn main() {
             app.manage(mgr.clone());
 
             let _ = startup::export_extension_to_dir(&startup::default_extension_export_dir());
+            let _ = startup::export_firefox_extension_to_dir(&startup::default_firefox_extension_export_dir());
 
             let port = mgr.settings.read().bridge_port;
             bridge::spawn_bridge_server(mgr.clone(), port);

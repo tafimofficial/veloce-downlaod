@@ -1,0 +1,53 @@
+{
+  "manifest_version": 2,
+  "name": "VeloceDM Integration Module",
+  "version": "1.1.1",
+  "description": "IDM-style aggressive download interception & YouTube/Facebook/HTML5 video stream sniffer for Mozilla Firefox & VeloceDM.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "velocedm@velocedm.app",
+      "strict_min_version": "128.0"
+    }
+  },
+  "permissions": [
+    "<all_urls>",
+    "downloads",
+    "webRequest",
+    "tabs",
+    "storage",
+    "contextMenus",
+    "cookies"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "browser_action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content-main.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content-ui.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

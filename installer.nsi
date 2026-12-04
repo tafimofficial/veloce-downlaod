@@ -2,11 +2,11 @@
 
 !define APPNAME "VeloceDM"
 !define COMPNAME "VeloceDM"
-!define VERSION "1.1.0"
+!define VERSION "1.1.1"
 !define EXENAME "VeloceDM.exe"
 
 Name "${APPNAME} ${VERSION}"
-OutFile "VeloceDM_1.1.0_Setup.exe"
+OutFile "VeloceDM_1.1.1_Setup.exe"
 InstallDir "$PROGRAMFILES64\${APPNAME}"
 InstallDirRegKey HKLM "Software\${APPNAME}" "InstallDir"
 RequestExecutionLevel admin
@@ -49,10 +49,24 @@ Section "Install VeloceDM" SecMain
   File "extension\icons\icon48.png"
   File "extension\icons\icon128.png"
 
+  SetOutPath "$INSTDIR\extension-firefox"
+  File "extension-firefox\manifest.json"
+  File "extension-firefox\background.js"
+  File "extension-firefox\content-main.js"
+  File "extension-firefox\content-ui.js"
+  File "extension-firefox\popup.html"
+  File "extension-firefox\popup.js"
+
+  SetOutPath "$INSTDIR\extension-firefox\icons"
+  File "extension-firefox\icons\icon16.png"
+  File "extension-firefox\icons\icon48.png"
+  File "extension-firefox\icons\icon128.png"
+
   ; Shortcuts (Taskbar / Desktop / Start Menu)
   CreateDirectory "$SMPROGRAMS\${APPNAME}"
   CreateShortcut "$SMPROGRAMS\${APPNAME}\${APPNAME}.lnk" "$INSTDIR\${EXENAME}" "" "$INSTDIR\icon.ico" 0
-  CreateShortcut "$SMPROGRAMS\${APPNAME}\Browser Extension Folder.lnk" "$INSTDIR\extension"
+  CreateShortcut "$SMPROGRAMS\${APPNAME}\Chrome-Edge-Brave-Opera Extension.lnk" "$INSTDIR\extension"
+  CreateShortcut "$SMPROGRAMS\${APPNAME}\Firefox Extension.lnk" "$INSTDIR\extension-firefox"
   CreateShortcut "$SMPROGRAMS\${APPNAME}\Uninstall ${APPNAME}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\icon.ico" 0
   CreateShortcut "$DESKTOP\${APPNAME}.lnk" "$INSTDIR\${EXENAME}" "" "$INSTDIR\icon.ico" 0
 
@@ -83,6 +97,7 @@ Section "Uninstall"
   Delete "$DESKTOP\${APPNAME}.lnk"
   RMDir /r "$SMPROGRAMS\${APPNAME}"
   RMDir /r "$INSTDIR\extension"
+  RMDir /r "$INSTDIR\extension-firefox"
   Delete "$INSTDIR\${EXENAME}"
   Delete "$INSTDIR\icon.ico"
   Delete "$INSTDIR\Uninstall.exe"

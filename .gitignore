@@ -4,6 +4,7 @@
 # Release binaries & archives (published via GitHub Releases)
 /*.exe
 /*.zip
+/*.xpi
 *.velocepart
 *.velocevideo
 *.veloceaudio

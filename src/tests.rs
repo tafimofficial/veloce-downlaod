@@ -549,3 +549,49 @@ fn test_settings_v2_migration_defaults_to_32_connections() {
     assert_eq!(def.default_connections, 32);
     assert!(def.max_bandwidth_priority);
 }
+
+#[test]
+fn test_browser_extensions_manifests_and_sync() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cr_dir = root.join("extension");
+    let ff_dir = root.join("extension-firefox");
+
+    let cr_manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(cr_dir.join("manifest.json")).unwrap(),
+    )
+    .expect("Chromium manifest.json must be valid JSON");
+    assert_eq!(cr_manifest["manifest_version"], 3);
+    assert!(cr_manifest["background"]["service_worker"].is_string());
+    assert!(cr_manifest["action"].is_object());
+
+    let ff_manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(ff_dir.join("manifest.json")).unwrap(),
+    )
+    .expect("Firefox manifest.json must be valid JSON");
+    assert_eq!(ff_manifest["manifest_version"], 2);
+    assert!(ff_manifest["browser_specific_settings"]["gecko"]["id"].is_string());
+    assert!(ff_manifest["background"]["scripts"].is_array());
+    assert!(ff_manifest["browser_action"].is_object());
+    let perms = ff_manifest["permissions"].as_array().unwrap();
+    assert!(perms.iter().any(|p| p == "<all_urls>"));
+    assert_eq!(
+        ff_manifest["content_scripts"][0]["world"],
+        serde_json::json!("MAIN")
+    );
+
+    // Ensure shared scripts, HTML, and icons remain byte-identical across Chromium and Firefox extensions
+    for rel in [
+        "background.js",
+        "content-main.js",
+        "content-ui.js",
+        "popup.html",
+        "popup.js",
+        "icons/icon16.png",
+        "icons/icon48.png",
+        "icons/icon128.png",
+    ] {
+        let a = std::fs::read(cr_dir.join(rel)).unwrap();
+        let b = std::fs::read(ff_dir.join(rel)).unwrap();
+        assert_eq!(a, b, "Shared extension file '{}' drifted between Chromium and Firefox", rel);
+    }
+}

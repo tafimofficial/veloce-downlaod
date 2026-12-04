@@ -6,6 +6,7 @@ use std::process::Command;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const EXT_MANIFEST: &str = include_str!("../extension/manifest.json");
+const EXT_FIREFOX_MANIFEST: &str = include_str!("../extension-firefox/manifest.json");
 const EXT_BACKGROUND: &str = include_str!("../extension/background.js");
 const EXT_CONTENT_MAIN: &str = include_str!("../extension/content-main.js");
 const EXT_CONTENT_UI: &str = include_str!("../extension/content-ui.js");
@@ -22,9 +23,16 @@ pub fn default_extension_export_dir() -> PathBuf {
         .join("extension")
 }
 
-pub fn export_extension_to_dir(target_dir: &Path) -> Result<PathBuf> {
+pub fn default_firefox_extension_export_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("VeloceDM")
+        .join("extension-firefox")
+}
+
+fn export_extension_bundle(target_dir: &Path, manifest_json: &str) -> Result<PathBuf> {
     std::fs::create_dir_all(target_dir.join("icons"))?;
-    std::fs::write(target_dir.join("manifest.json"), EXT_MANIFEST)?;
+    std::fs::write(target_dir.join("manifest.json"), manifest_json)?;
     std::fs::write(target_dir.join("background.js"), EXT_BACKGROUND)?;
     std::fs::write(target_dir.join("content-main.js"), EXT_CONTENT_MAIN)?;
     std::fs::write(target_dir.join("content-ui.js"), EXT_CONTENT_UI)?;
@@ -34,6 +42,14 @@ pub fn export_extension_to_dir(target_dir: &Path) -> Result<PathBuf> {
     std::fs::write(target_dir.join("icons").join("icon48.png"), EXT_ICON48)?;
     std::fs::write(target_dir.join("icons").join("icon128.png"), EXT_ICON128)?;
     Ok(target_dir.to_path_buf())
+}
+
+pub fn export_extension_to_dir(target_dir: &Path) -> Result<PathBuf> {
+    export_extension_bundle(target_dir, EXT_MANIFEST)
+}
+
+pub fn export_firefox_extension_to_dir(target_dir: &Path) -> Result<PathBuf> {
+    export_extension_bundle(target_dir, EXT_FIREFOX_MANIFEST)
 }
 
 #[cfg(windows)]

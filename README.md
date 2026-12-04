@@ -15,20 +15,25 @@ A fast, IDM-inspired Windows download manager built in **Rust** (`tokio`, `reqwe
   - Starts automatically with Windows (`--tray`) in the System Tray.
   - Auto-starts intercepted downloads into a single clean Downloading Popup (with live segment visualizer, inline `Change Folder`, speed limit, completion actions, and seamless Complete view).
   - Main Window with Quick URL bar, categories, rubber-band drag-to-select, `Ctrl+A`, Remove from List vs Permanent Delete, `Cancel`, Batch/Wildcard/Playlist Grabber, and Clipboard URL monitor.
-- **Chromium Extension (`extension/`):** Intercepts browser downloads with cookies/headers and injects an in-page floating video download panel on YouTube, Facebook, and HTML5 video players.
+- **Cross-Browser Extensions (`extension/` & `extension-firefox/`):** Intercepts browser downloads with cookies/headers and injects an in-page floating video download panel on YouTube, Facebook, and HTML5 video players across **Chrome, Microsoft Edge, Brave, Opera, and Mozilla Firefox**.
 
 ## Releases & Installation
 
 Download the latest assets from [Releases](https://github.com/tafimofficial/veloce-downlaod/releases):
 
-1. **`VeloceDM_1.1.0_Setup.exe`** — Native Windows Installer (recommended). Installs `VeloceDM.exe`, Desktop/Start Menu shortcuts, Windows Startup, and `extension/`.
+1. **`VeloceDM_1.1.1_Setup.exe`** — Native Windows Installer (recommended). Installs `VeloceDM.exe`, Desktop/Start Menu shortcuts, Windows Startup, `extension/` (Chromium), and `extension-firefox/` (Firefox).
 2. **`VeloceDM.exe`** — Standalone portable executable.
-3. **`VeloceDM-Extension.zip`** — Browser Extension for Chrome, Edge, Brave, and Opera.
+3. **`VeloceDM-Extension-Chromium.zip`** — Browser Extension for **Google Chrome, Microsoft Edge, Brave, and Opera**.
+4. **`VeloceDM-Extension-Firefox.zip` & `VeloceDM-Extension-Firefox.xpi`** — Browser Extension for **Mozilla Firefox (128+)**.
 
-### Loading the Browser Extension
-1. Extract `VeloceDM-Extension.zip` (or use `C:\Program Files\VeloceDM\extension`).
-2. Open `chrome://extensions` or `edge://extensions` and enable **Developer mode**.
-3. Click **Load unpacked** and select the extracted folder.
+### Loading the Browser Extensions
+- **Chrome / Microsoft Edge / Brave / Opera:**
+  1. Extract `VeloceDM-Extension-Chromium.zip` (or use `C:\Program Files\VeloceDM\extension`).
+  2. Open `chrome://extensions`, `edge://extensions`, `brave://extensions`, or `opera://extensions` and enable **Developer mode**.
+  3. Click **Load unpacked** and select the extracted folder.
+- **Mozilla Firefox (128+):**
+  1. Open `about:debugging#/runtime/this-firefox`.
+  2. Click **Load Temporary Add-on...** and choose `VeloceDM-Extension-Firefox.xpi` (or extract `VeloceDM-Extension-Firefox.zip` / open `C:\Program Files\VeloceDM\extension-firefox` and select `manifest.json`).
 
 ## Building from Source
 

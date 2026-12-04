@@ -1,4 +1,6 @@
 const BRIDGE_HTTP = "http://127.0.0.1:47890";
+const extApi = typeof browser !== "undefined" ? browser : chrome;
+const actionApi = extApi.action || extApi.browserAction;
 
 let bridgeOnline = false;
 let interceptEnabled = true;
@@ -6,12 +8,53 @@ let latestBridgeStatus = { active: [], total_speed_bps: 0, total_tasks: 0, inter
 
 const tabMedia = new Map();
 const recentInterceptedUrls = new Map();
+const notifyTimers = new Map();
 
-chrome.storage.local.get(["interceptEnabled"], (res) => {
-  if (typeof res.interceptEnabled === "boolean") {
+function storageGet(keys) {
+  try {
+    const res = extApi.storage.local.get(keys);
+    if (res && typeof res.then === "function") return res;
+  } catch {}
+  return new Promise((resolve) => chrome.storage.local.get(keys, resolve));
+}
+
+function removeAllMenus() {
+  return new Promise((resolve) => {
+    try {
+      const res = extApi.contextMenus.removeAll();
+      if (res && typeof res.then === "function") {
+        res.then(resolve, resolve);
+        return;
+      }
+    } catch {}
+    try {
+      chrome.contextMenus.removeAll(resolve);
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function sendTabMsgSafe(tabId, payload) {
+  try {
+    const res = extApi.tabs.sendMessage(tabId, payload);
+    if (res && typeof res.catch === "function") {
+      res.catch(() => {});
+      return;
+    }
+  } catch {}
+  try {
+    chrome.tabs.sendMessage(tabId, payload, () => {
+      void chrome.runtime.lastError;
+    });
+  } catch {}
+}
+
+storageGet(["interceptEnabled"]).then((res) => {
+  if (res && typeof res.interceptEnabled === "boolean") {
     interceptEnabled = res.interceptEnabled;
   }
-});
+}).catch(() => {});
 
 function getTabBucket(tabId) {
   if (!tabMedia.has(tabId)) {
@@ -60,35 +103,46 @@ async function checkBridgeHealth() {
 }
 
 function updateBadge() {
+  if (!actionApi) return;
   if (!bridgeOnline) {
-    chrome.action.setBadgeText({ text: "" });
+    actionApi.setBadgeText({ text: "" });
     return;
   }
   const activeCount = (latestBridgeStatus.active && latestBridgeStatus.active.length) || 0;
   if (activeCount > 0) {
-    chrome.action.setBadgeText({ text: String(activeCount) });
-    chrome.action.setBadgeBackgroundColor({ color: "#0ea5e9" });
+    actionApi.setBadgeText({ text: String(activeCount) });
+    actionApi.setBadgeBackgroundColor({ color: "#0ea5e9" });
   } else {
-    chrome.action.setBadgeText({ text: interceptEnabled ? "ON" : "" });
-    chrome.action.setBadgeBackgroundColor({ color: "#10b981" });
+    actionApi.setBadgeText({ text: interceptEnabled ? "ON" : "" });
+    actionApi.setBadgeBackgroundColor({ color: "#10b981" });
   }
 }
 
-// Context Menu
-chrome.runtime.onInstalled.addListener(() => {
-  chrome.contextMenus.removeAll(() => {
-    chrome.contextMenus.create({
+async function recreateContextMenus() {
+  try {
+    await removeAllMenus();
+    extApi.contextMenus.create({
       id: "velocedm-download-link",
       title: "Download with VeloceDM",
       contexts: ["link", "video", "audio", "image"]
     });
-    chrome.contextMenus.create({
+    extApi.contextMenus.create({
       id: "velocedm-download-page",
       title: "Download Page Video with VeloceDM",
       contexts: ["page"]
     });
-  });
+  } catch {}
+}
+
+// Context Menu (registered cleanly on install and browser startup for Chrome, Edge, Brave, Opera, and Firefox)
+extApi.runtime.onInstalled.addListener(() => {
+  recreateContextMenus();
 });
+if (extApi.runtime.onStartup) {
+  extApi.runtime.onStartup.addListener(() => {
+    recreateContextMenus();
+  });
+}
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const targetUrl = info.linkUrl || info.srcUrl || info.pageUrl;
@@ -105,7 +159,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
 async function getCookieHeader(targetUrl) {
   try {
-    const cookies = await chrome.cookies.getAll({ url: targetUrl });
+    const cookies = await extApi.cookies.getAll({ url: targetUrl });
     if (!cookies || !cookies.length) return "";
     return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
   } catch {
@@ -148,8 +202,8 @@ chrome.downloads.onCreated.addListener(async (item) => {
 
   recentInterceptedUrls.set(url, now);
   try {
-    await chrome.downloads.cancel(item.id);
-    await chrome.downloads.erase({ id: item.id });
+    await extApi.downloads.cancel(item.id);
+    await extApi.downloads.erase({ id: item.id });
   } catch {}
 
   const cookies = await getCookieHeader(url);
@@ -342,6 +396,11 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabMedia.delete(tabId);
+  const t = notifyTimers.get(tabId);
+  if (t) {
+    clearTimeout(t);
+    notifyTimers.delete(tabId);
+  }
 });
 
 function detectPlatform(url) {
@@ -461,14 +520,15 @@ function buildOptionsForTab(tabId) {
   return options;
 }
 
-let notifyTimer = null;
 function notifyTabPanel(tabId) {
-  if (notifyTimer) clearTimeout(notifyTimer);
-  notifyTimer = setTimeout(() => {
+  const prevTimer = notifyTimers.get(tabId);
+  if (prevTimer) clearTimeout(prevTimer);
+  const timer = setTimeout(() => {
+    notifyTimers.delete(tabId);
     const bucket = tabMedia.get(tabId);
     if (!bucket) return;
     const options = buildOptionsForTab(tabId);
-    chrome.tabs.sendMessage(tabId, {
+    sendTabMsgSafe(tabId, {
       type: "VELOCEDM_MEDIA_UPDATE",
       platform: bucket.platform,
       title: bucket.title,
@@ -476,8 +536,9 @@ function notifyTabPanel(tabId) {
       videoPageUrl: bucket.videoPageUrl || bucket.pageUrl,
       activeVideoId: bucket.activeVideoId || null,
       options
-    }).catch(() => {});
+    });
   }, 220);
+  notifyTimers.set(tabId, timer);
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -601,7 +662,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "SET_INTERCEPT") {
     interceptEnabled = !!msg.enabled;
-    chrome.storage.local.set({ interceptEnabled });
+    try {
+      const p = extApi.storage.local.set({ interceptEnabled });
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    } catch {}
     updateBadge();
     sendResponse({ ok: true, interceptEnabled });
     return true;

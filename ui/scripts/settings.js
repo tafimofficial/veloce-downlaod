@@ -36,6 +36,8 @@
     document.getElementById("s-sched-stop").value = settings.scheduler_stop_time || "";
 
     document.getElementById("ext-path-box").value = sys.default_ext_dir;
+    const ffBox = document.getElementById("ff-ext-path-box");
+    if (ffBox && sys.firefox_ext_dir) ffBox.value = sys.firefox_ext_dir;
     const badge = document.getElementById("ext-conn-badge");
     badge.textContent = sys.extension_connected
       ? `Connected (:${sys.bridge_port})`
@@ -88,11 +90,23 @@
     invoke("open_directory", { dir: document.getElementById("ext-path-box").value });
   });
 
+  document.getElementById("btn-open-ff-ext").addEventListener("click", () => {
+    invoke("open_directory", { dir: document.getElementById("ff-ext-path-box").value });
+  });
+
   document.getElementById("btn-export-custom").addEventListener("click", async () => {
     const folder = await pickFolder();
     if (folder) {
-      const out = await invoke("export_browser_extension", { dir: folder });
-      document.getElementById("save-msg").textContent = `Exported extension to ${out}`;
+      const out = await invoke("export_browser_extension", { dir: folder, browser: "chromium" });
+      document.getElementById("save-msg").textContent = `Exported Chromium extension to ${out}`;
+    }
+  });
+
+  document.getElementById("btn-export-firefox").addEventListener("click", async () => {
+    const folder = await pickFolder();
+    if (folder) {
+      const out = await invoke("export_browser_extension", { dir: folder, browser: "firefox" });
+      document.getElementById("save-msg").textContent = `Exported Firefox extension to ${out}`;
     }
   });
 
@@ -103,6 +117,18 @@
   document.getElementById("btn-copy-edge").addEventListener("click", () => {
     navigator.clipboard.writeText("edge://extensions");
     document.getElementById("save-msg").textContent = "Copied edge://extensions to clipboard";
+  });
+  document.getElementById("btn-copy-brave").addEventListener("click", () => {
+    navigator.clipboard.writeText("brave://extensions");
+    document.getElementById("save-msg").textContent = "Copied brave://extensions to clipboard";
+  });
+  document.getElementById("btn-copy-opera").addEventListener("click", () => {
+    navigator.clipboard.writeText("opera://extensions");
+    document.getElementById("save-msg").textContent = "Copied opera://extensions to clipboard";
+  });
+  document.getElementById("btn-copy-firefox").addEventListener("click", () => {
+    navigator.clipboard.writeText("about:debugging#/runtime/this-firefox");
+    document.getElementById("save-msg").textContent = "Copied about:debugging#/runtime/this-firefox to clipboard";
   });
 
   document.getElementById("btn-save").addEventListener("click", async () => {
