@@ -1,4 +1,6 @@
-use crate::engine::{compute_sha256, download_file_segmented, RateLimiter, TaskControl};
+use crate::engine::{
+    compute_sha256, download_file_segmented, download_file_segmented_tuned, RateLimiter, TaskControl,
+};
 use crate::extractors::{gdrive, github, youtube};
 use crate::models::{merge_ranges, missing_ranges, sanitize_filename, Category};
 use crate::muxer::find_ffmpeg;
@@ -594,4 +596,282 @@ fn test_browser_extensions_manifests_and_sync() {
         let b = std::fs::read(ff_dir.join(rel)).unwrap();
         assert_eq!(a, b, "Shared extension file '{}' drifted between Chromium and Firefox", rel);
     }
+}
+
+#[tokio::test]
+async fn test_slow_tail_hedged_racing_and_stalled_socket_recovery() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let total_len = 4 * 1024 * 1024;
+    let payload: Vec<u8> = (0..total_len).map(|i| ((i * 53 + 7) & 0xff) as u8).collect();
+    let payload = Arc::new(payload);
+    let stall_once = Arc::new(AtomicUsize::new(0));
+
+    let app = Router::new()
+        .route(
+            "/tailstall.bin",
+            get(|State((data, cnt)): State<(Arc<Vec<u8>>, Arc<AtomicUsize>)>, headers: HeaderMap| async move {
+                let len = data.len();
+                if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                    if let Some(spec) = range_val.strip_prefix("bytes=") {
+                        let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", ""));
+                        let s: usize = s_str.parse().unwrap_or(0);
+                        let e: usize = if e_str.is_empty() {
+                            len - 1
+                        } else {
+                            e_str.parse::<usize>().unwrap_or(len - 1).min(len - 1)
+                        };
+                        // Stall the very last segment on its first fetch to force slow/tail recovery & hedging!
+                        if s >= len - 512 * 1024 && cnt.fetch_add(1, Ordering::Relaxed) == 0 {
+                            let first_chunk = bytes::Bytes::from(data[s..s + 4096].to_vec());
+                            let stalled_stream = futures_util::stream::unfold(0u8, move |stage| {
+                                let fc = first_chunk.clone();
+                                async move {
+                                    if stage == 0 {
+                                        Some((Ok::<bytes::Bytes, std::io::Error>(fc), 1))
+                                    } else {
+                                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                                        None
+                                    }
+                                }
+                            });
+                            return Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(header::ACCEPT_RANGES, "bytes")
+                                .header(header::CONTENT_LENGTH, e - s + 1)
+                                .header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", s, e, len))
+                                .body(Body::from_stream(stalled_stream))
+                                .unwrap();
+                        }
+                        let slice = data[s..=e].to_vec();
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(header::CONTENT_LENGTH, slice.len())
+                            .header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", s, e, len))
+                            .body(Body::from(slice))
+                            .unwrap();
+                    }
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_LENGTH, len)
+                    .body(Body::from((*data).clone()))
+                    .unwrap()
+            }),
+        )
+        .with_state((payload.clone(), stall_once));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!("velocedm_hedge_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let part_file = tmp_dir.join("tailstall.bin.velocepart");
+    let ctrl = Arc::new(TaskControl::new(None));
+    let lim = Arc::new(RateLimiter::new(None));
+
+    let started = std::time::Instant::now();
+    let (ranges, tot, _) = download_file_segmented_tuned(
+        format!("http://127.0.0.1:{}/tailstall.bin", port),
+        &part_file,
+        HashMap::new(),
+        None,
+        true,
+        Vec::new(),
+        16,
+        true,
+        true,
+        "main",
+        ctrl,
+        lim,
+        |_| {},
+    )
+    .await
+    .expect("Hedged tail recovery should succeed quickly");
+    let elapsed = started.elapsed();
+
+    assert_eq!(tot, Some(total_len as u64));
+    assert_eq!(ranges, vec![(0, total_len as u64)]);
+    assert!(
+        elapsed.as_secs_f64() < 4.5,
+        "Tail hedging/recovery took too long: {:?}",
+        elapsed
+    );
+
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        compute_sha256(&part_file).unwrap(),
+        hex::encode(Sha256::digest(&*payload))
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_single_stream_async_disk_writer_integrity() {
+    let total_len = 3 * 1024 * 1024 + 12345;
+    let payload: Vec<u8> = (0..total_len).map(|i| ((i * 29 + 3) & 0xff) as u8).collect();
+    let payload = Arc::new(payload);
+
+    let app = Router::new()
+        .route(
+            "/single.bin",
+            get(|State(data): State<Arc<Vec<u8>>>| async move {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, data.len())
+                    .body(Body::from((*data).clone()))
+                    .unwrap()
+            }),
+        )
+        .with_state(payload.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!("velocedm_single_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let part_file = tmp_dir.join("single.bin.velocepart");
+    let ctrl = Arc::new(TaskControl::new(None));
+    let lim = Arc::new(RateLimiter::new(None));
+
+    let (ranges, tot, resumable) = download_file_segmented_tuned(
+        format!("http://127.0.0.1:{}/single.bin", port),
+        &part_file,
+        HashMap::new(),
+        None,
+        false,
+        Vec::new(),
+        32,
+        true,
+        true,
+        "main",
+        ctrl,
+        lim,
+        |_| {},
+    )
+    .await
+    .expect("Single stream async disk download should succeed");
+
+    assert!(!resumable);
+    assert_eq!(tot, Some(total_len as u64));
+    assert_eq!(ranges, vec![(0, total_len as u64)]);
+
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        compute_sha256(&part_file).unwrap(),
+        hex::encode(Sha256::digest(&*payload))
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_adaptive_scaling_with_per_connection_throttle() {
+    let total_len = 16 * 1024 * 1024;
+    let payload: Vec<u8> = (0..total_len).map(|i| ((i * 41 + 13) & 0xff) as u8).collect();
+    let payload = Arc::new(payload);
+
+    let app = Router::new()
+        .route(
+            "/shaped.bin",
+            get(|State(data): State<Arc<Vec<u8>>>, headers: HeaderMap| async move {
+                let len = data.len();
+                let (s, e) = if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                    if let Some(spec) = range_val.strip_prefix("bytes=") {
+                        let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", ""));
+                        let s: usize = s_str.parse().unwrap_or(0);
+                        let e: usize = if e_str.is_empty() {
+                            len - 1
+                        } else {
+                            e_str.parse::<usize>().unwrap_or(len - 1).min(len - 1)
+                        };
+                        (s, e)
+                    } else {
+                        (0, len - 1)
+                    }
+                } else {
+                    (0, len - 1)
+                };
+
+                let slice = data[s..=e].to_vec();
+                let stream = futures_util::stream::unfold((slice, 0usize), |(buf, pos)| async move {
+                    if pos >= buf.len() {
+                        return None;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    let next_end = (pos + 16 * 1024).min(buf.len());
+                    let chunk = bytes::Bytes::copy_from_slice(&buf[pos..next_end]);
+                    Some((Ok::<bytes::Bytes, std::io::Error>(chunk), (buf, next_end)))
+                });
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_LENGTH, e - s + 1)
+                    .header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", s, e, len))
+                    .body(Body::from_stream(stream))
+                    .unwrap()
+            }),
+        )
+        .with_state(payload.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!("velocedm_adapt_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let part_file = tmp_dir.join("shaped.bin.velocepart");
+    let ctrl = Arc::new(TaskControl::new(None));
+    let lim = Arc::new(RateLimiter::new(None));
+    let peak_conns = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let peak_clone = peak_conns.clone();
+
+    let (ranges, tot, resumable) = download_file_segmented_tuned(
+        format!("http://127.0.0.1:{}/shaped.bin", port),
+        &part_file,
+        HashMap::new(),
+        None,
+        true,
+        Vec::new(),
+        16,
+        true,
+        true,
+        "main",
+        ctrl,
+        lim,
+        move |snap| {
+            let cur = snap.active_connections;
+            peak_clone.fetch_max(cur, std::sync::atomic::Ordering::Relaxed);
+        },
+    )
+    .await
+    .expect("Adaptive scaling download should succeed");
+
+    assert!(resumable);
+    assert_eq!(tot, Some(total_len as u64));
+    assert_eq!(ranges, vec![(0, total_len as u64)]);
+    let peak = peak_conns.load(std::sync::atomic::Ordering::Relaxed);
+    println!("Adaptive scaling peak active connections: {}", peak);
+    assert!(peak > 16, "Expected adaptive scaling above 16 connections, saw {}", peak);
+
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        compute_sha256(&part_file).unwrap(),
+        hex::encode(Sha256::digest(&*payload))
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    server.abort();
 }

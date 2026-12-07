@@ -1,12 +1,16 @@
-use crate::engine::{build_client, ProgressSnapshot, RateLimiter, TaskControl};
+use crate::engine::{
+    build_request_headers, shared_h2_download_shard, shared_http1_download_client,
+    ProgressSnapshot, RateLimiter, TaskControl,
+};
 use crate::models::SegmentSnapshot;
 use crate::muxer::remux_hls_segments;
 use anyhow::{anyhow, Result};
 use futures_util::stream::{self, StreamExt};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use url::Url;
 
 pub fn is_hls_url(url: &str) -> bool {
@@ -20,6 +24,7 @@ pub async fn download_hls_stream<F>(
     ffmpeg_custom: Option<&str>,
     headers: &HashMap<String, String>,
     max_connections: u8,
+    force_http1: bool,
     control: Arc<TaskControl>,
     global_limiter: Arc<RateLimiter>,
     on_progress: F,
@@ -27,8 +32,15 @@ pub async fn download_hls_stream<F>(
 where
     F: Fn(ProgressSnapshot) + Send + Sync + 'static,
 {
-    let client = build_client(headers, false)?;
-    let text = client.get(playlist_url).send().await?.text().await?;
+    let req_headers = build_request_headers(headers);
+    let playlist_client = shared_h2_download_shard(0)?;
+    let text = playlist_client
+        .get(playlist_url)
+        .headers(req_headers.clone())
+        .send()
+        .await?
+        .text()
+        .await?;
     let base_url = Url::parse(playlist_url)?;
 
     // If Master Playlist, choose highest bandwidth variant
@@ -41,7 +53,13 @@ where
     let media_text = if media_playlist_url == playlist_url {
         text
     } else {
-        client.get(&media_playlist_url).send().await?.text().await?
+        playlist_client
+            .get(&media_playlist_url)
+            .headers(req_headers.clone())
+            .send()
+            .await?
+            .text()
+            .await?
     };
     let media_base = Url::parse(&media_playlist_url)?;
 
@@ -79,7 +97,16 @@ where
     let _ = std::fs::create_dir_all(&seg_dir);
 
     let init_data = if let Some(iu) = init_url {
-        Some(client.get(&iu).send().await?.bytes().await?.to_vec())
+        Some(
+            playlist_client
+                .get(&iu)
+                .headers(req_headers.clone())
+                .send()
+                .await?
+                .bytes()
+                .await?
+                .to_vec(),
+        )
     } else {
         None
     };
@@ -88,32 +115,164 @@ where
     let done_count = Arc::new(AtomicUsize::new(0));
     let downloaded_bytes = Arc::new(AtomicU64::new(0));
     let on_progress = Arc::new(on_progress);
-    let conns = (max_connections as usize).clamp(1, 32);
-    let started_at = std::time::Instant::now();
+    let conns = (max_connections as usize).clamp(1, 64).min(total_segs).max(1);
+    let active_in_flight = Arc::new(AtomicUsize::new(0));
+    let prefer_http2 = Arc::new(AtomicBool::new(!force_http1));
+    let http1_client = shared_http1_download_client()?;
+
+    // Live 200ms rolling 1s throughput ticker for HLS segments
+    let ticker_done = Arc::new(AtomicBool::new(false));
+    let ticker_flag = ticker_done.clone();
+    let dl_t = downloaded_bytes.clone();
+    let done_t = done_count.clone();
+    let act_t = active_in_flight.clone();
+    let cb_t = on_progress.clone();
+    let ctrl_t = control.clone();
+    let ticker_handle = tokio::spawn(async move {
+        let mut last_dl = 0u64;
+        let mut last_tick = Instant::now();
+        let mut ring: [(u64, f64); 5] = [(0, 0.2); 5];
+        let mut r_idx = 0usize;
+        let mut r_len = 0usize;
+        let mut stop_rx = ctrl_t.subscribe_stop();
+
+        while !ticker_flag.load(Ordering::Relaxed) && !ctrl_t.is_stopped() {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {},
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() { break; }
+                }
+            }
+            if ticker_flag.load(Ordering::Relaxed) || ctrl_t.is_stopped() {
+                break;
+            }
+            let now = Instant::now();
+            let dt = now.duration_since(last_tick).as_secs_f64().max(0.05);
+            last_tick = now;
+
+            let dl = dl_t.load(Ordering::Relaxed);
+            let delta = dl.saturating_sub(last_dl);
+            last_dl = dl;
+            ring[r_idx] = (delta, dt);
+            r_idx = (r_idx + 1) % ring.len();
+            r_len = (r_len + 1).min(ring.len());
+            let (wb, wt) = ring[..r_len]
+                .iter()
+                .fold((0u64, 0.0f64), |acc, &(b, t)| (acc.0 + b, acc.1 + t));
+            let speed_bps = (wb as f64 / wt.max(0.05)) as u64;
+
+            let d = done_t.load(Ordering::Relaxed);
+            let est_total = if d > 0 {
+                ((dl as f64 / d as f64) * total_segs as f64) as u64
+            } else {
+                dl
+            };
+            cb_t(ProgressSnapshot {
+                downloaded_bytes: dl,
+                total_bytes: Some(est_total.max(dl)),
+                speed_bps,
+                active_connections: act_t.load(Ordering::Relaxed).min(255) as u8,
+                completed_ranges: vec![(0, dl)],
+                segments: vec![SegmentSnapshot {
+                    id: 1,
+                    start: 0,
+                    current: d as u64,
+                    end: total_segs as u64,
+                    speed_bps,
+                    state: format!("Segment {}/{}", d, total_segs),
+                    track: "hls".to_string(),
+                }],
+            });
+        }
+    });
 
     let indexed: Vec<(usize, String)> = seg_urls.into_iter().enumerate().collect();
     let results: Vec<Result<(usize, std::path::PathBuf)>> = stream::iter(indexed)
         .map(|(idx, seg_url)| {
-            let client = client.clone();
             let seg_dir = seg_dir.clone();
             let control = control.clone();
             let global_limiter = global_limiter.clone();
             let done_count = done_count.clone();
             let downloaded_bytes = downloaded_bytes.clone();
-            let on_progress = on_progress.clone();
             let init_data = init_data.clone();
+            let req_headers = req_headers.clone();
+            let http1_client = http1_client.clone();
+            let prefer_http2 = prefer_http2.clone();
+            let active_in_flight = active_in_flight.clone();
             async move {
                 if control.is_stopped() {
                     return Err(anyhow!("Paused"));
                 }
                 let seg_file = seg_dir.join(format!("seg_{:06}.ts", idx));
                 if !seg_file.exists() {
-                    let bytes = tokio::select! {
-                        r = client.get(&seg_url).send() => r?.bytes().await?,
-                        _ = control.wait_stop() => return Err(anyhow!("Paused")),
-                    };
-                    control.task_limiter.acquire(bytes.len(), &control).await;
-                    global_limiter.acquire(bytes.len(), &control).await;
+                    active_in_flight.fetch_add(1, Ordering::Relaxed);
+                    let mut last_err: Option<anyhow::Error> = None;
+                    let mut fetched: Option<bytes::Bytes> = None;
+
+                    for attempt in 0..8usize {
+                        if control.is_stopped() {
+                            active_in_flight.fetch_sub(1, Ordering::Relaxed);
+                            return Err(anyhow!("Paused"));
+                        }
+                        let client = if prefer_http2.load(Ordering::Relaxed) {
+                            shared_h2_download_shard(idx + attempt)?
+                        } else {
+                            http1_client.clone()
+                        };
+                        let res = tokio::select! {
+                            r = async {
+                                let resp = client.get(&seg_url).headers(req_headers.clone()).send().await?;
+                                let status = resp.status();
+                                if !status.is_success() {
+                                    let code = status.as_u16();
+                                    if matches!(code, 400 | 421 | 426 | 505) {
+                                        prefer_http2.store(true, Ordering::Relaxed);
+                                    }
+                                    return Err(anyhow!("HTTP {} on HLS segment {}", code, idx));
+                                }
+                                Ok(resp.bytes().await?)
+                            } => r,
+                            _ = tokio::time::sleep(Duration::from_secs(12)) => {
+                                Err(anyhow!("HLS segment {} timed out", idx))
+                            }
+                            _ = control.wait_stop() => {
+                                active_in_flight.fetch_sub(1, Ordering::Relaxed);
+                                return Err(anyhow!("Paused"));
+                            }
+                        };
+
+                        match res {
+                            Ok(b) => {
+                                fetched = Some(b);
+                                break;
+                            }
+                            Err(e) => {
+                                if !prefer_http2.load(Ordering::Relaxed) && attempt == 0 {
+                                    prefer_http2.store(true, Ordering::Relaxed);
+                                }
+                                last_err = Some(e);
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis((150 * (attempt as u64 + 1)).min(1500))) => {},
+                                    _ = control.wait_stop() => {
+                                        active_in_flight.fetch_sub(1, Ordering::Relaxed);
+                                        return Err(anyhow!("Paused"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    active_in_flight.fetch_sub(1, Ordering::Relaxed);
+                    let bytes = fetched.ok_or_else(|| {
+                        last_err.unwrap_or_else(|| anyhow!("Failed HLS segment {}", idx))
+                    })?;
+
+                    if control.task_limiter.is_enabled() {
+                        control.task_limiter.acquire(bytes.len(), &control).await;
+                    }
+                    if global_limiter.is_enabled() {
+                        global_limiter.acquire(bytes.len(), &control).await;
+                    }
                     if control.is_stopped() {
                         return Err(anyhow!("Paused"));
                     }
@@ -129,33 +288,16 @@ where
                 } else if let Ok(meta) = tokio::fs::metadata(&seg_file).await {
                     downloaded_bytes.fetch_add(meta.len(), Ordering::Relaxed);
                 }
-                let d = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                let dl = downloaded_bytes.load(Ordering::Relaxed);
-                let elapsed = started_at.elapsed().as_secs_f64().max(0.2);
-                let speed_bps = (dl as f64 / elapsed) as u64;
-                let est_total = (dl as f64 / d as f64 * total_segs as f64) as u64;
-                on_progress(ProgressSnapshot {
-                    downloaded_bytes: dl,
-                    total_bytes: Some(est_total.max(dl)),
-                    speed_bps,
-                    active_connections: conns as u8,
-                    completed_ranges: vec![(0, dl)],
-                    segments: vec![SegmentSnapshot {
-                        id: 1,
-                        start: 0,
-                        current: d as u64,
-                        end: total_segs as u64,
-                        speed_bps,
-                        state: format!("Segment {}/{}", d, total_segs),
-                        track: "hls".to_string(),
-                    }],
-                });
+                done_count.fetch_add(1, Ordering::Relaxed);
                 Ok((idx, seg_file))
             }
         })
         .buffer_unordered(conns)
         .collect()
         .await;
+
+    ticker_done.store(true, Ordering::Relaxed);
+    let _ = ticker_handle.await;
 
     if control.is_stopped() {
         return Err(anyhow!("Paused"));

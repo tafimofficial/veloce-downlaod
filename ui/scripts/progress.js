@@ -57,7 +57,9 @@
       statusEl.style.color = "var(--text-muted)";
       speedPill.textContent = fmtSpeed(t.speed_bps);
       document.getElementById("p-eta").textContent = `ETA: ${fmtEta(t.eta_seconds)}`;
-      document.getElementById("p-conns").textContent = `${t.active_connections}/${t.max_connections} threads`;
+      const cap = Math.max(t.active_connections, t.max_connections);
+      const boostTag = t.active_connections > t.max_connections ? " (Boost)" : "";
+      document.getElementById("p-conns").textContent = `${t.active_connections}/${cap} threads${boostTag}`;
       bar.classList.add("active");
       prBtn.textContent = "Pause";
       prBtn.disabled = false;

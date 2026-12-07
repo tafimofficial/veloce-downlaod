@@ -4,7 +4,7 @@ A fast, IDM-inspired Windows download manager built in **Rust** (`tokio`, `reqwe
 
 ## Key Features
 
-- **Max-Bandwidth Multi-Segment Engine:** Non-blocking async OS disk-writer pipeline + dynamic in-half work-stealing HTTP Range segmentation (default `32` threads, configurable up to `48`/`64`) with independent HTTP/1.1 TCP sockets (`http1_only`), sharded HTTP/2 fallback, 1-RTT shared TLS session cache, 6s anti-stall rotation, Windows EcoQoS/Priority Boost, and instant `watch`-based Pause/Resume.
+- **Max-Bandwidth 99% Saturation Engine:** Recycled non-blocking async OS disk-writer pipeline (96 x 1 MB zero-VirtualAlloc pool) + longest-ETA work-stealing + adaptive 32→64 TCP scaling with 429/503 throttle backoff + speculative hedged tail racing + cached round-robin CDN DNS + shared warm TLS/HTTP1 & 32-shard HTTP/2 pools (fixed 8MB/32MB flow windows) + 2.5s anti-stall rotation + Windows EcoQoS/Priority Boost.
 - **NTFS Sparse File Allocation:** Uses Windows `FSCTL_SET_SPARSE` during download so storage is allocated gradually as data arrives instead of locking the full file size upfront.
 - **Platform Extractors & Lossless Muxing:**
   - **YouTube:** Native Innertube extraction (up to 4K/60fps) + automatic `403`/expiry recovery + concurrent separate Video & Audio download merged via FFmpeg (`-c copy`), plus MP3 320k conversion and playlist batch support.
@@ -21,7 +21,7 @@ A fast, IDM-inspired Windows download manager built in **Rust** (`tokio`, `reqwe
 
 Download the latest assets from [Releases](https://github.com/tafimofficial/veloce-downlaod/releases):
 
-1. **`VeloceDM_1.1.1_Setup.exe`** — Native Windows Installer (recommended). Installs `VeloceDM.exe`, Desktop/Start Menu shortcuts, Windows Startup, `extension/` (Chromium), and `extension-firefox/` (Firefox).
+1. **`VeloceDM_1.2.0_Setup.exe`** — Native Windows Installer (recommended). Installs `VeloceDM.exe`, Desktop/Start Menu shortcuts, Windows Startup, `extension/` (Chromium), and `extension-firefox/` (Firefox).
 2. **`VeloceDM.exe`** — Standalone portable executable.
 3. **`VeloceDM-Extension-Chromium.zip`** — Browser Extension for **Google Chrome, Microsoft Edge, Brave, and Opera**.
 4. **`VeloceDM-Extension-Firefox.zip` & `VeloceDM-Extension-Firefox.xpi`** — Browser Extension for **Mozilla Firefox (128+)**.

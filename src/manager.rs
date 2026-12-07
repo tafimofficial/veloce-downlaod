@@ -1,5 +1,5 @@
 use crate::engine::{
-    compute_sha256, download_file_segmented, ProgressSnapshot, RateLimiter, TaskControl,
+    compute_sha256, download_file_segmented_tuned, ProgressSnapshot, RateLimiter, TaskControl,
 };
 use crate::extractors::analyze_url;
 use crate::extractors::hls_dash::download_hls_stream;
@@ -733,9 +733,13 @@ impl DownloadManager {
             }
         }
 
-        let (force_http1, ffmpeg_custom) = {
+        let (force_http1, max_bw_prio, ffmpeg_custom) = {
             let s = self.settings.read();
-            (s.aggressive_http1_sockets, s.ffmpeg_path.clone())
+            (
+                s.aggressive_http1_sockets,
+                s.max_bandwidth_priority,
+                s.ffmpeg_path.clone(),
+            )
         };
 
         let final_path = PathBuf::from(&task.full_path);
@@ -753,6 +757,7 @@ impl DownloadManager {
                 ffmpeg_custom.as_deref(),
                 &task.headers,
                 task.max_connections,
+                force_http1,
                 control.clone(),
                 self.global_limiter.clone(),
                 move |snap| {
@@ -768,8 +773,13 @@ impl DownloadManager {
             let v_part = video_part_path(&final_path);
             let a_part = audio_part_path(&final_path);
 
-            let v_conns = ((task.max_connections as f32 * 0.75).round() as u8).max(4);
-            let a_conns = task.max_connections.saturating_sub(v_conns).max(4);
+            let a_conns = (task.max_connections / 6)
+                .clamp(2, 8)
+                .min(task.max_connections.max(1));
+            let v_conns = task
+                .max_connections
+                .saturating_sub(a_conns)
+                .max(task.max_connections.min(8));
 
             let mut cur_video_url = task.resolved_url.clone();
             let mut cur_headers = task.headers.clone();
@@ -802,7 +812,7 @@ impl DownloadManager {
                 let st_a = shared_state.clone();
                 let tid_a = task_id.to_string();
 
-                let fut_v = download_file_segmented(
+                let fut_v = download_file_segmented_tuned(
                     cur_video_url.clone(),
                     &v_part,
                     cur_headers.clone(),
@@ -811,6 +821,7 @@ impl DownloadManager {
                     cur_v_ranges.clone(),
                     v_conns,
                     force_http1,
+                    max_bw_prio,
                     "video",
                     control.clone(),
                     self.global_limiter.clone(),
@@ -826,7 +837,7 @@ impl DownloadManager {
                     },
                 );
 
-                let fut_a = download_file_segmented(
+                let fut_a = download_file_segmented_tuned(
                     audio_url.clone(),
                     &a_part,
                     cur_headers.clone(),
@@ -835,6 +846,7 @@ impl DownloadManager {
                     cur_a_ranges.clone(),
                     a_conns,
                     force_http1,
+                    false,
                     "audio",
                     control.clone(),
                     self.global_limiter.clone(),
@@ -973,7 +985,7 @@ impl DownloadManager {
         for attempt in 0..2 {
             let mgr = Arc::clone(self);
             let tid = task_id.to_string();
-            let res = download_file_segmented(
+            let res = download_file_segmented_tuned(
                 cur_url.clone(),
                 &part,
                 cur_headers.clone(),
@@ -982,6 +994,7 @@ impl DownloadManager {
                 cur_ranges.clone(),
                 task.max_connections,
                 force_http1,
+                max_bw_prio,
                 "main",
                 control.clone(),
                 self.global_limiter.clone(),
